@@ -48,6 +48,7 @@ class AppConfig:
     """Persisted user configuration for Screenshot AI."""
 
     hotkey: str = "Ctrl+Shift+Q"
+    secondary_hotkey: str = "Alt+Q"
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
     ocr_mode: str = "auto"

@@ -19,6 +19,7 @@ from app.capture import capture_virtual_screen, pil_to_qpixmap
 from app.config import CONFIG_DIR, AppConfig, load_config, save_config
 from app.hotkey import GlobalHotkeyManager
 from app.startup import set_startup_enabled
+from app.ui.annotations import save_pil_image_dialog
 from app.ui.overlay import SelectionOverlay
 from app.ui.result_window import ResultWindow
 from app.ui.settings_dialog import SettingsDialog
@@ -61,10 +62,17 @@ class ScreenshotAIApp(QObject):
         QLocalServer.removeServer(_INSTANCE_SERVER_NAME)
         self._instance_server.listen(_INSTANCE_SERVER_NAME)
 
-        self._hotkey_mgr = GlobalHotkeyManager(qt_app)
+        self._hotkey_mgr = GlobalHotkeyManager(qt_app, hotkey_id=1)
         self._hotkey_mgr.triggered.connect(self.start_capture)
 
-        self._tray = TrayController(self._config.hotkey, parent=self)
+        self._secondary_hotkey_mgr = GlobalHotkeyManager(qt_app, hotkey_id=2)
+        self._secondary_hotkey_mgr.triggered.connect(self.start_capture)
+
+        self._tray = TrayController(
+            self._config.hotkey,
+            secondary_hotkey_label=self._config.secondary_hotkey,
+            parent=self,
+        )
         self._tray.capture_requested.connect(self._start_capture_after_menu_close)
         self._tray.settings_requested.connect(self.open_settings)
         self._tray.check_update_requested.connect(self.check_for_updates)
@@ -81,18 +89,32 @@ class ScreenshotAIApp(QObject):
                 lambda: self._updater.check_now(self._config.effective_github_repo(), silent=True),
             )
 
-        ok, err = self._hotkey_mgr.register(self._config.hotkey)
-        if ok:
+        warnings: list[str] = []
+        ok_primary, err_primary = self._hotkey_mgr.register(self._config.hotkey)
+        if not ok_primary:
+            warnings.append(err_primary)
+
+        if self._config.secondary_hotkey.strip():
+            ok_sec, err_sec = self._secondary_hotkey_mgr.register(self._config.secondary_hotkey)
+            if not ok_sec:
+                warnings.append(err_sec)
+
+        if not warnings:
+            capture_combo = (
+                f"{self._config.hotkey} / {self._config.secondary_hotkey}"
+                if self._config.secondary_hotkey.strip()
+                else self._config.hotkey
+            )
             self._tray.showMessage(
                 "Screenshot AI đã sẵn sàng",
-                f"Nhấn {self._config.hotkey} để chụp vùng màn hình (OCR hoặc hỏi Gemini AI).",
+                f"Nhấn {capture_combo} để chụp vùng màn hình (OCR, vẽ, check mã màu hoặc hỏi Gemini AI).",
                 QSystemTrayIcon.MessageIcon.Information,
                 3500,
             )
         else:
             self._tray.showMessage(
                 "Cảnh báo phím tắt",
-                err,
+                "\n".join(warnings),
                 QSystemTrayIcon.MessageIcon.Warning,
                 5000,
             )
@@ -115,6 +137,7 @@ class ScreenshotAIApp(QObject):
         overlay.google_ai_requested.connect(self._handle_google_ai)
         overlay.ai_requested.connect(self._handle_ai)
         overlay.copy_image_requested.connect(self._handle_copy_image)
+        overlay.save_image_requested.connect(self._handle_save_image)
         overlay.cancelled.connect(self._retire_overlay)
 
         self._overlay = overlay
@@ -198,6 +221,20 @@ class ScreenshotAIApp(QObject):
             2000,
         )
 
+    def _handle_save_image(self, image: Image.Image) -> None:
+        self._retire_overlay()
+        QTimer.singleShot(60, lambda img=image: self._prompt_save_image(img))
+
+    def _prompt_save_image(self, image: Image.Image) -> None:
+        saved = save_pil_image_dialog(None, image)
+        if saved is not None:
+            self._tray.showMessage(
+                "Đã lưu ảnh",
+                f"Ảnh đã được lưu tại: {saved}",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+
     def open_settings(self) -> None:
         """Open the settings dialog and apply any changes."""
         dialog = SettingsDialog(self._config)
@@ -208,17 +245,30 @@ class ScreenshotAIApp(QObject):
         if new_config.hotkey != self._config.hotkey:
             ok, err = self._hotkey_mgr.register(new_config.hotkey)
             if not ok:
-                QMessageBox.warning(None, "Lỗi đăng ký phím tắt", err)
+                QMessageBox.warning(None, "Lỗi đăng ký phím tắt chụp ảnh 1", err)
                 # Restore previous hotkey
                 self._hotkey_mgr.register(self._config.hotkey)
                 new_config.hotkey = self._config.hotkey
+
+        if new_config.secondary_hotkey != self._config.secondary_hotkey:
+            if new_config.secondary_hotkey:
+                ok_sec, err_sec = self._secondary_hotkey_mgr.register(new_config.secondary_hotkey)
+                if not ok_sec:
+                    QMessageBox.warning(None, "Lỗi đăng ký phím tắt chụp ảnh 2", err_sec)
+                    if self._config.secondary_hotkey:
+                        self._secondary_hotkey_mgr.register(self._config.secondary_hotkey)
+                    else:
+                        self._secondary_hotkey_mgr.unregister()
+                    new_config.secondary_hotkey = self._config.secondary_hotkey
+            else:
+                self._secondary_hotkey_mgr.unregister()
 
         self._config = new_config
         save_config(self._config)
         startup_ok, startup_err = set_startup_enabled(dialog.start_with_windows_enabled())
         if not startup_ok and startup_err:
             QMessageBox.warning(None, "Lỗi khởi động cùng Windows", startup_err)
-        self._tray.update_hotkey_label(self._config.hotkey)
+        self._tray.update_hotkey_labels(self._config.hotkey, self._config.secondary_hotkey)
         for win in self._result_windows:
             win.update_config(self._config)
 
@@ -239,9 +289,10 @@ class ScreenshotAIApp(QObject):
         conn.close()
 
     def quit_app(self) -> None:
-        """Clean up hotkey and exit the application."""
+        """Clean up hotkeys and exit the application."""
         self._instance_server.close()
         self._hotkey_mgr.dispose()
+        self._secondary_hotkey_mgr.dispose()
         self._tray.hide()
         self._qt_app.quit()
 

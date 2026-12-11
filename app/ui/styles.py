@@ -125,6 +125,52 @@ QFrame#ToolbarCard QPushButton {
     padding: 6px 11px;
 }
 
+QFrame#ToolbarCard QPushButton#DrawToolBtn,
+QPushButton#DrawToolBtn {
+    background-color: #172033;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 2px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QFrame#ToolbarCard QPushButton#DrawToolBtn:hover,
+QPushButton#DrawToolBtn:hover {
+    background-color: #334155;
+    border-color: #475569;
+}
+
+QFrame#ToolbarCard QPushButton#DrawToolBtn:checked,
+QPushButton#DrawToolBtn:checked {
+    background-color: #0284C7;
+    border-color: #38BDF8;
+    color: #FFFFFF;
+}
+
+QFrame#ToolbarCard QPushButton#DrawSizeBtn,
+QPushButton#DrawSizeBtn {
+    background-color: #172033;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 2px 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #CBD5E1;
+}
+
+QFrame#ToolbarCard QPushButton#DrawSizeBtn:hover,
+QPushButton#DrawSizeBtn:hover {
+    background-color: #334155;
+}
+
+QFrame#ToolbarCard QPushButton#DrawSizeBtn:checked,
+QPushButton#DrawSizeBtn:checked {
+    background-color: #0284C7;
+    border-color: #38BDF8;
+    color: #FFFFFF;
+}
+
 QFrame#ToolbarCard QPushButton#ChipBtn {
     padding: 4px 10px;
 }

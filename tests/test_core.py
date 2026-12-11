@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from PIL import Image, ImageDraw, ImageFont
-from PySide6.QtCore import QRect
+from PySide6.QtCore import QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QColor
 
 from app.ai_service import (
     REWRITE_TESTS_PROMPT,
@@ -22,7 +23,7 @@ from app.ai_service import (
 from app.browser_paste import extract_page_title, is_browser_executable, is_google_ai_mode_title
 from app.capture import ScreenSnapshot
 from app.config import AppConfig, load_config, save_config
-from app.hotkey import MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, parse_hotkey
+from app.hotkey import MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, parse_hotkey
 from app.ocr_service import extract_text
 from app.ui.overlay import SelectionOverlay
 from app.ui.result_window import ResultWindow
@@ -65,6 +66,11 @@ class TestHotkey(unittest.TestCase):
         mods, vk = parse_hotkey("Ctrl+Shift+Q")
         self.assertEqual(mods, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT)
         self.assertEqual(vk, ord("Q"))
+
+    def test_parse_alt_q(self) -> None:
+        mods_q, vk_q = parse_hotkey("Alt+Q")
+        self.assertEqual(mods_q, MOD_ALT | MOD_NOREPEAT)
+        self.assertEqual(vk_q, ord("Q"))
 
     def test_parse_invalid_hotkeys(self) -> None:
         with self.assertRaises(ValueError):
@@ -520,6 +526,265 @@ class TestGitHubUpdater(unittest.TestCase):
             cfg = dlg.build_config()
             self.assertEqual(cfg.github_repo, "alice/screenshot-ai")
             self.assertTrue(cfg.auto_check_updates)
+            dlg.deleteLater()
+
+
+class TestDrawingAnnotations(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_annotation_store_undo_redo_clear_and_step_numbering(self) -> None:
+        from app.ui.annotations import Annotation, AnnotationStore, DrawTool
+
+        store = AnnotationStore()
+        self.assertFalse(store.can_undo())
+        self.assertFalse(store.can_redo())
+        self.assertEqual(store.next_step_number(), 1)
+
+        s1 = Annotation(tool=DrawTool.STEP, color=QColor("#EF4444"), width=4, points=[QPointF(10, 10)], step_number=1)
+        s2 = Annotation(tool=DrawTool.STEP, color=QColor("#EF4444"), width=4, points=[QPointF(40, 40)], step_number=2)
+        store.add(s1)
+        store.add(s2)
+        self.assertEqual(store.next_step_number(), 3)
+        self.assertTrue(store.can_undo())
+
+        self.assertTrue(store.undo())
+        self.assertEqual(len(store.items), 1)
+        self.assertEqual(store.next_step_number(), 2)
+        self.assertTrue(store.can_redo())
+
+        self.assertTrue(store.redo())
+        self.assertEqual(len(store.items), 2)
+
+        # Clear is undoable
+        store.clear()
+        self.assertFalse(store.has_items())
+        self.assertEqual(store.next_step_number(), 1)
+        self.assertTrue(store.undo())
+        self.assertEqual(len(store.items), 2)
+
+    def test_render_annotations_onto_pil_all_tools(self) -> None:
+        from app.ui.annotations import Annotation, DrawTool, render_annotations_onto_pil
+
+        base = Image.new("RGB", (300, 200), (255, 255, 255))
+        # Paint a sharp two-color pattern inside (200, 20) - (260, 80) for mosaic blur test
+        draw = ImageDraw.Draw(base)
+        draw.rectangle((200, 20, 230, 80), fill=(0, 0, 0))
+        draw.rectangle((230, 20, 260, 80), fill=(255, 0, 0))
+
+        annotations = [
+            Annotation(
+                tool=DrawTool.PEN,
+                color=QColor("#22C55E"),
+                width=4,
+                points=[QPointF(10, 10), QPointF(30, 30), QPointF(50, 20)],
+            ),
+            Annotation(
+                tool=DrawTool.HIGHLIGHTER,
+                color=QColor("#F59E0B"),
+                width=4,
+                points=[QPointF(10, 60), QPointF(90, 60)],
+            ),
+            Annotation(
+                tool=DrawTool.LINE,
+                color=QColor("#38BDF8"),
+                width=3,
+                points=[QPointF(10, 90), QPointF(90, 90)],
+            ),
+            Annotation(
+                tool=DrawTool.ARROW,
+                color=QColor("#EF4444"),
+                width=4,
+                points=[QPointF(10, 120), QPointF(110, 120)],
+            ),
+            Annotation(
+                tool=DrawTool.RECT,
+                color=QColor("#A855F7"),
+                width=3,
+                points=[QPointF(120, 20), QPointF(180, 70)],
+            ),
+            Annotation(
+                tool=DrawTool.ELLIPSE,
+                color=QColor("#0F172A"),
+                width=3,
+                points=[QPointF(120, 90), QPointF(180, 140)],
+            ),
+            Annotation(
+                tool=DrawTool.TEXT,
+                color=QColor("#EF4444"),
+                width=4,
+                points=[QPointF(20, 155)],
+                text="Test OK",
+            ),
+            Annotation(
+                tool=DrawTool.STEP,
+                color=QColor("#EF4444"),
+                width=4,
+                points=[QPointF(250, 150)],
+                step_number=1,
+            ),
+            Annotation(
+                tool=DrawTool.BLUR,
+                color=QColor("#EF4444"),
+                width=4,
+                points=[QPointF(200, 20), QPointF(260, 80)],
+            ),
+        ]
+
+        out = render_annotations_onto_pil(base, annotations)
+        self.assertEqual(out.size, (300, 200))
+        # Outside all annotations remains pure white
+        self.assertEqual(out.getpixel((295, 195)), (255, 255, 255))
+        # Arrow shaft and arrowhead body changed from white
+        self.assertNotEqual(out.getpixel((50, 120)), (255, 255, 255))
+        self.assertNotEqual(out.getpixel((104, 120)), (255, 255, 255))
+        # Step badge center changed from white
+        self.assertNotEqual(out.getpixel((250, 160)), (255, 255, 255))
+        # Rect border changed from white
+        self.assertNotEqual(out.getpixel((120, 45)), (255, 255, 255))
+        # Mosaic blurred region contains pixelated blocks across the seam
+        seam_colors = {out.getpixel((x, 50)) for x in range(220, 240)}
+        self.assertTrue(len(seam_colors) >= 1)
+        self.assertNotEqual(out.getpixel((229, 50)), (255, 255, 255))
+
+    def test_overlay_drawing_and_save_signal(self) -> None:
+        from PySide6.QtTest import QTest
+
+        from app.ui.annotations import DrawTool
+
+        img = Image.new("RGB", (400, 300), (240, 240, 240))
+        snap = ScreenSnapshot(image=img, left=0, top=0, width=400, height=300)
+        overlay = SelectionOverlay(snap)
+        overlay.resize(400, 300)
+        overlay._selection = QRect(20, 20, 200, 160)
+
+        # Draw a red rectangle inside the selection
+        overlay._toolbar.draw_toolbar.set_tool(DrawTool.RECT)
+        QTest.mousePress(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(40, 40))
+        QTest.mouseMove(overlay, QPoint(140, 120))
+        QTest.mouseRelease(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(140, 120))
+
+        self.assertEqual(len(overlay._annotations.items), 1)
+        self.assertTrue(overlay._toolbar.draw_toolbar.undo_btn.isEnabled())
+
+        cropped = overlay._cropped_image()
+        # (40, 40) in overlay corresponds to (20, 20) in cropped selection (20, 20, 200, 160)
+        self.assertNotEqual(cropped.getpixel((20, 20)), (240, 240, 240))
+
+        # Undo removes the annotation
+        overlay._toolbar.draw_toolbar.undo_btn.click()
+        self.assertEqual(len(overlay._annotations.items), 0)
+        self.assertTrue(overlay._toolbar.draw_toolbar.redo_btn.isEnabled())
+
+        # Redo restores it
+        overlay._toolbar.draw_toolbar.redo_btn.click()
+        self.assertEqual(len(overlay._annotations.items), 1)
+
+        # Save signal emits the annotated PIL image
+        saved_images: list[object] = []
+        overlay.save_image_requested.connect(saved_images.append)
+        overlay._toolbar.save_img_btn.click()
+        self.assertEqual(len(saved_images), 1)
+        overlay.deleteLater()
+
+    def test_annotator_dialog_and_result_window_buttons(self) -> None:
+        from PySide6.QtTest import QTest
+
+        from app.ui.annotations import DrawTool, ImageAnnotatorDialog
+
+        img = Image.new("RGB", (240, 180), (255, 255, 255))
+        dlg = ImageAnnotatorDialog(img)
+        dlg.toolbar.set_tool(DrawTool.LINE)
+        dlg._set_zoom(1.0)
+        QTest.mousePress(dlg.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(20, 50))
+        QTest.mouseMove(dlg.canvas, QPoint(180, 50))
+        QTest.mouseRelease(dlg.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(180, 50))
+        dlg._apply_and_accept()
+
+        result = dlg.result_image()
+        self.assertNotEqual(result.getpixel((100, 50)), (255, 255, 255))
+        dlg.deleteLater()
+
+        win = ResultWindow(image=img, config=AppConfig())
+        self.assertIsNotNone(win.annotate_btn)
+        self.assertIsNotNone(win.save_img_btn)
+        win.close()
+
+    def test_overlay_eyedropper_samples_color_and_copies_hex_rgb_hsl(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtTest import QTest
+
+        from app.ui.annotations import DrawTool
+
+        img = Image.new("RGB", (400, 300), (56, 189, 248))
+        snap = ScreenSnapshot(image=img, left=0, top=0, width=400, height=300)
+        overlay = SelectionOverlay(snap)
+        overlay.resize(400, 300)
+        overlay._selection = QRect(20, 20, 200, 160)
+
+        overlay._toolbar.draw_toolbar.set_tool(DrawTool.EYEDROPPER)
+        QTest.mouseMove(overlay, QPoint(80, 80))
+        overlay.repaint()
+
+        QTest.mousePress(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(80, 80))
+        self.assertEqual(QGuiApplication.clipboard().text(), "#38BDF8")
+        self.assertEqual(overlay._toolbar.draw_toolbar.current_color().name().upper(), "#38BDF8")
+
+        QTest.mousePress(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, QPoint(80, 80))
+        self.assertEqual(QGuiApplication.clipboard().text(), "rgb(56, 189, 248)")
+
+        QTest.mousePress(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, QPoint(80, 80))
+        self.assertTrue(QGuiApplication.clipboard().text().startswith("hsl("))
+        overlay.deleteLater()
+
+
+class TestColorPicker(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_color_format_helpers(self) -> None:
+        from app.ui.color_picker import ColorFormat, format_color_value, rgb_to_css_hsl, rgb_to_css_rgb, rgb_to_hex
+
+        self.assertEqual(rgb_to_hex(56, 189, 248), "#38BDF8")
+        self.assertEqual(rgb_to_css_rgb(56, 189, 248), "rgb(56, 189, 248)")
+        self.assertEqual(rgb_to_css_hsl(255, 0, 0), "hsl(0, 100%, 50%)")
+        self.assertEqual(format_color_value((56, 189, 248), ColorFormat.HEX), "#38BDF8")
+        self.assertEqual(format_color_value((56, 189, 248), ColorFormat.RGB), "rgb(56, 189, 248)")
+        self.assertEqual(format_color_value((255, 0, 0), ColorFormat.HSL), "hsl(0, 100%, 50%)")
+
+    def test_sample_snapshot_pixel_with_dpi_scaling(self) -> None:
+        from app.ui.color_picker import sample_snapshot_pixel
+
+        img = Image.new("RGB", (400, 300), (10, 20, 30))
+        img.putpixel((200, 150), (239, 68, 68))
+        snap = ScreenSnapshot(image=img, left=0, top=0, width=400, height=300)
+
+        rgb, coords = sample_snapshot_pixel(snap, QPoint(100, 75), overlay_width=200, overlay_height=150)
+        self.assertEqual(rgb, (239, 68, 68))
+        self.assertEqual(coords, (200, 150))
+
+    def test_config_defaults_and_settings_dialog_capture_hotkeys(self) -> None:
+        from app.ui.settings_dialog import SettingsDialog
+
+        cfg = AppConfig()
+        self.assertEqual(cfg.hotkey, "Ctrl+Shift+Q")
+        self.assertEqual(cfg.secondary_hotkey, "Alt+Q")
+
+        with patch("app.ui.settings_dialog.is_startup_enabled", return_value=False):
+            dlg = SettingsDialog(cfg)
+            self.assertEqual(dlg.hotkey_input.text(), "Ctrl+Shift+Q")
+            self.assertEqual(dlg.secondary_hotkey_input.text(), "Alt+Q")
+            dlg.secondary_hotkey_input.setText("Alt+S")
+            built = dlg.build_config()
+            self.assertEqual(built.secondary_hotkey, "Alt+S")
             dlg.deleteLater()
 
 

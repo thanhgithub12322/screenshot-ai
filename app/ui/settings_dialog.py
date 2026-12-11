@@ -44,7 +44,7 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
         form.setSpacing(10)
 
-        # Hotkey
+        # Hotkey 1
         hotkey_row = QHBoxLayout()
         self.hotkey_input = QLineEdit(self._config.hotkey)
         self.hotkey_input.setPlaceholderText("Ví dụ: Ctrl+Shift+Q")
@@ -55,7 +55,20 @@ class SettingsDialog(QDialog):
         )
         hotkey_row.addWidget(self.hotkey_input, 1)
         hotkey_row.addWidget(preset_btn)
-        form.addRow("Phím tắt chụp ảnh:", hotkey_row)
+        form.addRow("Phím tắt chụp ảnh 1:", hotkey_row)
+
+        # Hotkey 2
+        sec_hotkey_row = QHBoxLayout()
+        self.secondary_hotkey_input = QLineEdit(self._config.secondary_hotkey)
+        self.secondary_hotkey_input.setPlaceholderText("Ví dụ: Alt+Q (có thể để trống)")
+        sec_preset_btn = QComboBox()
+        sec_preset_btn.addItems(["Chọn nhanh...", "Alt+Q", "Alt+S", "Ctrl+Shift+X", ""])
+        sec_preset_btn.currentTextChanged.connect(
+            lambda text: self.secondary_hotkey_input.setText(text) if text != "Chọn nhanh..." else None
+        )
+        sec_hotkey_row.addWidget(self.secondary_hotkey_input, 1)
+        sec_hotkey_row.addWidget(sec_preset_btn)
+        form.addRow("Phím tắt chụp ảnh 2:", sec_hotkey_row)
 
         # Gemini API Key
         key_row = QHBoxLayout()
@@ -139,11 +152,26 @@ class SettingsDialog(QDialog):
 
     def _on_save(self) -> None:
         hotkey = self.hotkey_input.text().strip()
+        secondary_hotkey = self.secondary_hotkey_input.text().strip()
         try:
-            parse_hotkey(hotkey)
+            parsed_capture = parse_hotkey(hotkey)
         except ValueError as exc:
-            QMessageBox.warning(self, "Phím tắt không hợp lệ", str(exc))
+            QMessageBox.warning(self, "Phím tắt chụp ảnh 1 không hợp lệ", str(exc))
             return
+
+        if secondary_hotkey:
+            try:
+                parsed_sec = parse_hotkey(secondary_hotkey)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Phím tắt chụp ảnh 2 không hợp lệ", str(exc))
+                return
+            if parsed_sec == parsed_capture:
+                QMessageBox.warning(
+                    self,
+                    "Trùng phím tắt",
+                    "Phím tắt chụp ảnh 2 không được trùng với Phím tắt chụp ảnh 1.",
+                )
+                return
 
         model = self.model_combo.currentText().strip()
         if not model:
@@ -171,6 +199,7 @@ class SettingsDialog(QDialog):
         normalized_repo = normalize_github_repo(repo_raw) if repo_raw else ""
         return AppConfig(
             hotkey=self.hotkey_input.text().strip(),
+            secondary_hotkey=self.secondary_hotkey_input.text().strip(),
             gemini_api_key=self.api_key_input.text().strip(),
             gemini_model=self.model_combo.currentText().strip(),
             ocr_mode=self.ocr_combo.currentData(),

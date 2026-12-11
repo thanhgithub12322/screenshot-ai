@@ -56,11 +56,18 @@ class TrayController(QSystemTrayIcon):
     check_update_requested = Signal()
     quit_requested = Signal()
 
-    def __init__(self, hotkey_label: str, parent=None) -> None:
+    def __init__(
+        self,
+        hotkey_label: str,
+        secondary_hotkey_label: str = "Alt+Q",
+        parent=None,
+    ) -> None:
         super().__init__(create_app_icon(), parent)
         self._menu = QMenu()
+        self._capture_hotkey = hotkey_label
+        self._secondary_hotkey = secondary_hotkey_label
 
-        self._capture_action = QAction(f"📷 Chụp màn hình ({hotkey_label})", self._menu)
+        self._capture_action = QAction("", self._menu)
         self._capture_action.triggered.connect(self.capture_requested.emit)
 
         self._settings_action = QAction("⚙️ Cài đặt (API Key, Phím tắt...)", self._menu)
@@ -79,13 +86,24 @@ class TrayController(QSystemTrayIcon):
         self._menu.addAction(self._quit_action)
 
         self.setContextMenu(self._menu)
-        self.update_hotkey_label(hotkey_label)
+        self.update_hotkey_labels(hotkey_label, secondary_hotkey_label)
         self.activated.connect(self._on_activated)
 
     def update_hotkey_label(self, hotkey_label: str) -> None:
-        """Update menu item and tooltip when the hotkey changes."""
-        self._capture_action.setText(f"📷 Chụp màn hình ({hotkey_label})")
-        self.setToolTip(f"Screenshot AI — Nhấn {hotkey_label} để chụp màn hình")
+        """Update capture menu item and tooltip when the primary capture hotkey changes."""
+        self.update_hotkey_labels(hotkey_label, self._secondary_hotkey)
+
+    def update_hotkey_labels(
+        self,
+        capture_hotkey: str,
+        secondary_hotkey: str = "",
+    ) -> None:
+        """Update menu item and tooltip when capture hotkeys change."""
+        self._capture_hotkey = capture_hotkey
+        self._secondary_hotkey = secondary_hotkey
+        capture_combo = f"{capture_hotkey} / {secondary_hotkey}" if secondary_hotkey else capture_hotkey
+        self._capture_action.setText(f"📷 Chụp màn hình ({capture_combo})")
+        self.setToolTip(f"Screenshot AI — Nhấn {capture_combo} để chụp màn hình")
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (

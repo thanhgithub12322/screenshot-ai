@@ -23,6 +23,7 @@ from app.browser_paste import GoogleAiModePaster
 from app.capture import pil_to_qpixmap
 from app.config import AppConfig
 from app.ocr_service import extract_text
+from app.ui.annotations import ImageAnnotatorDialog, save_pil_image_dialog
 from app.ui.styles import APP_STYLESHEET
 
 
@@ -180,17 +181,25 @@ class ResultWindow(QWidget):
         preview_layout.setSpacing(12)
 
         self.thumb_label = QLabel()
-        pix = pil_to_qpixmap(self._image)
-        scaled = pix.scaled(160, 84, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        self.thumb_label.setPixmap(scaled)
         self.thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         info_col = QVBoxLayout()
         info_col.setSpacing(4)
-        dim_label = QLabel(f"Vùng ảnh đã chọn: {self._image.width} × {self._image.height} px")
-        dim_label.setObjectName("MutedLabel")
-        copy_img_btn = QPushButton("📋 Copy Ảnh")
-        copy_img_btn.clicked.connect(self._copy_image)
+        self._dim_label = QLabel()
+        self._dim_label.setObjectName("MutedLabel")
+        self._refresh_thumbnail()
+
+        self.annotate_btn = QPushButton("✏️ Vẽ / Ghi chú")
+        self.annotate_btn.setToolTip("Mở trình vẽ để khoanh vùng, vẽ mũi tên, làm mờ, thêm chữ lên ảnh")
+        self.annotate_btn.clicked.connect(self.open_annotator)
+
+        self.copy_img_btn = QPushButton("📋 Copy Ảnh")
+        self.copy_img_btn.clicked.connect(self._copy_image)
+
+        self.save_img_btn = QPushButton("💾 Lưu Ảnh")
+        self.save_img_btn.setToolTip("Lưu ảnh hiện tại ra file PNG/JPG")
+        self.save_img_btn.clicked.connect(self._save_image)
+
         preview_google_ai_btn = QPushButton("🌐 Google AI (Chrome)")
         preview_google_ai_btn.setObjectName("GoogleAiBtn")
         preview_google_ai_btn.setToolTip("Mở Google AI Mode trên Chrome và tự dán ảnh đã chọn")
@@ -198,11 +207,13 @@ class ResultWindow(QWidget):
 
         preview_btn_row = QHBoxLayout()
         preview_btn_row.setSpacing(6)
-        preview_btn_row.addWidget(copy_img_btn)
+        preview_btn_row.addWidget(self.annotate_btn)
+        preview_btn_row.addWidget(self.copy_img_btn)
+        preview_btn_row.addWidget(self.save_img_btn)
         preview_btn_row.addWidget(preview_google_ai_btn)
         preview_btn_row.addStretch(1)
 
-        info_col.addWidget(dim_label)
+        info_col.addWidget(self._dim_label)
         info_col.addLayout(preview_btn_row)
         info_col.addStretch(1)
 
@@ -527,6 +538,27 @@ class ResultWindow(QWidget):
 
     def _copy_image(self) -> None:
         QGuiApplication.clipboard().setPixmap(pil_to_qpixmap(self._image))
+        self._flash_button(self.copy_img_btn, "📋 Copy Ảnh", "✓ Đã Copy!", None)
+
+    def _save_image(self) -> None:
+        saved = save_pil_image_dialog(self, self._image)
+        if saved is not None:
+            self._flash_button(self.save_img_btn, "💾 Lưu Ảnh", "✓ Đã lưu!", None)
+
+    def _refresh_thumbnail(self) -> None:
+        pix = pil_to_qpixmap(self._image)
+        scaled = pix.scaled(160, 84, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        self.thumb_label.setPixmap(scaled)
+        self._dim_label.setText(f"Vùng ảnh đã chọn: {self._image.width} × {self._image.height} px")
+
+    def open_annotator(self) -> None:
+        """Open the modal drawing editor on the captured image."""
+        dlg = ImageAnnotatorDialog(self._image, parent=self)
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            self._image = dlg.result_image()
+            self._refresh_thumbnail()
+            self.ocr_status_label.setText("✓ Đã cập nhật hình ảnh với các nét vẽ mới")
+            self.ai_status_label.setText("✓ Đã cập nhật hình ảnh với các nét vẽ mới")
 
     def _flash_button(self, button: QPushButton, default_text: str, done_text: str, default_obj: str | None) -> None:
         button.setText(done_text)
