@@ -1,0 +1,527 @@
+"""Unit tests for Screenshot AI core modules."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from PIL import Image, ImageDraw, ImageFont
+from PySide6.QtCore import QRect
+
+from app.ai_service import (
+    REWRITE_TESTS_PROMPT,
+    TRANSLATE_EN_VI_PROMPT,
+    ask_gemini_about_image,
+    build_google_ai_mode_url,
+    open_google_ai_mode,
+    open_url_in_chrome,
+)
+from app.browser_paste import extract_page_title, is_browser_executable, is_google_ai_mode_title
+from app.capture import ScreenSnapshot
+from app.config import AppConfig, load_config, save_config
+from app.hotkey import MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, parse_hotkey
+from app.ocr_service import extract_text
+from app.ui.overlay import SelectionOverlay
+from app.ui.result_window import ResultWindow
+
+
+class TestConfig(unittest.TestCase):
+    def test_save_and_load_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            cfg = AppConfig(
+                hotkey="Alt+Shift+S",
+                gemini_api_key="test-key-123",
+                gemini_model="gemini-2.5-pro",
+                ocr_mode="gemini",
+                ai_mode="gemini_api",
+                response_language="English",
+            )
+            save_config(cfg, path)
+            loaded = load_config(path)
+            self.assertEqual(loaded, cfg)
+
+    def test_invalid_ai_mode_falls_back_to_google_ai_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text('{"ai_mode": "unknown_mode"}', encoding="utf-8")
+            loaded = load_config(path)
+            self.assertEqual(loaded.ai_mode, "google_ai_mode")
+
+    def test_effective_ocr_mode_auto(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            cfg_no_key = AppConfig(gemini_api_key="", ocr_mode="auto")
+            self.assertEqual(cfg_no_key.effective_ocr_mode(), "tesseract")
+
+            cfg_with_key = AppConfig(gemini_api_key="AIzaDummy", ocr_mode="auto")
+            self.assertEqual(cfg_with_key.effective_ocr_mode(), "gemini")
+
+
+class TestHotkey(unittest.TestCase):
+    def test_parse_ctrl_shift_q(self) -> None:
+        mods, vk = parse_hotkey("Ctrl+Shift+Q")
+        self.assertEqual(mods, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT)
+        self.assertEqual(vk, ord("Q"))
+
+    def test_parse_invalid_hotkeys(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_hotkey("")
+        with self.assertRaises(ValueError):
+            parse_hotkey("Q")  # missing modifier
+        with self.assertRaises(ValueError):
+            parse_hotkey("Ctrl+A+B")  # two main keys
+
+
+class TestCapture(unittest.TestCase):
+    def test_crop_logical_rect_with_dpi_scaling(self) -> None:
+        # 2560x1440 physical image on a 2048x1152 logical screen (1.25x DPR)
+        img = Image.new("RGB", (2560, 1440), (10, 20, 30))
+        snap = ScreenSnapshot(image=img, left=0, top=0, width=2560, height=1440)
+        cropped = snap.crop_logical_rect(QRect(100, 100, 200, 100), overlay_width=2048, overlay_height=1152)
+        self.assertEqual(cropped.size, (250, 125))
+
+
+class TestOcrAndAiServices(unittest.TestCase):
+    def test_tesseract_vietnamese_light_and_dark(self) -> None:
+        font = ImageFont.truetype("C:/Windows/Fonts/segoeui.ttf", 18)
+        expected = "Xin chào Việt Nam! Tiếng Việt có dấu đầy đủ."
+
+        for bg, fg in (((255, 255, 255), (0, 0, 0)), ((18, 22, 34), (242, 245, 250))):
+            img = Image.new("RGB", (760, 90), bg)
+            draw = ImageDraw.Draw(img)
+            draw.text((20, 25), expected, fill=fg, font=font)
+            text, engine = extract_text(img, mode="tesseract")
+            self.assertEqual(engine, "Tesseract (Tiếng Việt Offline)")
+            self.assertEqual(text, expected)
+
+    def test_windows_ocr_runs_cleanly(self) -> None:
+        img = Image.new("RGB", (400, 120), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.text((20, 40), "HELLO 2026", fill=(0, 0, 0))
+        text, engine = extract_text(img, mode="windows")
+        self.assertEqual(engine, "Windows OCR (Offline)")
+        self.assertIsInstance(text, str)
+
+    def test_gemini_ocr_requires_key(self) -> None:
+        img = Image.new("RGB", (100, 100), (255, 255, 255))
+        with self.assertRaises(ValueError):
+            extract_text(img, mode="gemini", api_key="")
+
+    @patch("app.ocr_service.genai.Client")
+    def test_gemini_ocr_mocked(self, mock_client_cls: MagicMock) -> None:
+        mock_client = mock_client_cls.return_value
+        mock_client.models.generate_content.return_value = MagicMock(text="Xin chào Việt Nam")
+
+        img = Image.new("RGB", (100, 100), (255, 255, 255))
+        text, engine = extract_text(img, mode="gemini", api_key="fake-key", model="gemini-2.5-flash")
+        self.assertEqual(text, "Xin chào Việt Nam")
+        self.assertEqual(engine, "Gemini (gemini-2.5-flash)")
+
+    @patch("app.ai_service.genai.Client")
+    def test_ask_gemini_about_image_with_history(self, mock_client_cls: MagicMock) -> None:
+        mock_client = mock_client_cls.return_value
+        mock_client.models.generate_content.return_value = MagicMock(text="Đây là nút bấm màu xanh.")
+
+        img = Image.new("RGB", (100, 100), (0, 120, 255))
+        ans = ask_gemini_about_image(
+            img,
+            question="Nút này màu gì?",
+            history=[("Ảnh này là gì?", "Một giao diện ứng dụng.")],
+            api_key="fake-key",
+            model="gemini-3.5-flash-lite",
+        )
+        self.assertEqual(ans, "Đây là nút bấm màu xanh.")
+        call_kwargs = mock_client.models.generate_content.call_args.kwargs
+        self.assertEqual(len(call_kwargs["contents"]), 3)
+
+    @patch("app.ocr_service.genai.Client")
+    def test_gemini_ocr_falls_back_on_retired_model(self, mock_client_cls: MagicMock) -> None:
+        mock_client = mock_client_cls.return_value
+        mock_client.models.generate_content.side_effect = [
+            RuntimeError("404 NOT_FOUND: models/gemini-2.5-flash is no longer available to new users."),
+            MagicMock(text="F03DDC79\n55FF316B"),
+        ]
+
+        img = Image.new("RGB", (100, 100), (255, 255, 255))
+        text, engine = extract_text(img, mode="gemini", api_key="fake-key", model="gemini-2.5-flash")
+        self.assertEqual(text, "F03DDC79\n55FF316B")
+        self.assertEqual(engine, "Gemini (gemini-3.5-flash-lite)")
+        self.assertEqual(mock_client.models.generate_content.call_count, 2)
+
+    @patch("app.ai_service.genai.Client")
+    def test_gemini_does_not_fallback_on_auth_error(self, mock_client_cls: MagicMock) -> None:
+        mock_client = mock_client_cls.return_value
+        mock_client.models.generate_content.side_effect = RuntimeError("403 PERMISSION_DENIED: API_KEY_INVALID")
+
+        img = Image.new("RGB", (100, 100), (255, 255, 255))
+        with self.assertRaises(RuntimeError):
+            ask_gemini_about_image(img, question="Đọc mã", api_key="bad-key", model="gemini-3.5-flash-lite")
+        self.assertEqual(mock_client.models.generate_content.call_count, 1)
+
+
+    def test_google_ai_mode_url_and_opener(self) -> None:
+        self.assertEqual(build_google_ai_mode_url(), "https://www.google.com/search?udm=50")
+        self.assertEqual(
+            build_google_ai_mode_url("Giải thích ảnh"),
+            "https://www.google.com/search?udm=50&q=Gi%E1%BA%A3i+th%C3%ADch+%E1%BA%A3nh",
+        )
+        opened: list[str] = []
+        url = open_google_ai_mode("hello", opener=lambda u: opened.append(u) or True)
+        self.assertEqual(url, "https://www.google.com/search?udm=50&q=hello")
+        self.assertEqual(opened, ["https://www.google.com/search?udm=50&q=hello"])
+
+    @patch("app.ai_service.subprocess.Popen")
+    @patch("app.ai_service.find_chrome_executable", return_value=r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    def test_open_url_in_chrome_prefers_chrome(self, _mock_find: MagicMock, mock_popen: MagicMock) -> None:
+        ok = open_url_in_chrome("https://www.google.com/search?udm=50")
+        self.assertTrue(ok)
+        mock_popen.assert_called_once_with(
+            [r"C:\Program Files\Google\Chrome\Application\chrome.exe", "https://www.google.com/search?udm=50"]
+        )
+
+    @patch("app.ai_service.webbrowser.open", return_value=True)
+    @patch("app.ai_service.find_chrome_executable", return_value=None)
+    def test_open_url_in_chrome_falls_back_to_default_browser(
+        self,
+        _mock_find: MagicMock,
+        mock_wb_open: MagicMock,
+    ) -> None:
+        ok = open_url_in_chrome("https://www.google.com/search?udm=50")
+        self.assertTrue(ok)
+        mock_wb_open.assert_called_once_with("https://www.google.com/search?udm=50")
+
+    def test_browser_paste_title_helpers(self) -> None:
+        self.assertTrue(is_browser_executable("chrome.exe"))
+        self.assertTrue(is_browser_executable("MSEdge.exe"))
+        self.assertFalse(is_browser_executable("pythonw.exe"))
+
+        self.assertEqual(extract_page_title("Facebook - Google Chrome"), "Facebook")
+        self.assertEqual(extract_page_title("Google - Google Chrome"), "Google")
+        self.assertFalse(is_google_ai_mode_title("Facebook - Google Chrome"))
+        self.assertFalse(is_google_ai_mode_title("New Tab - Google Chrome"))
+        self.assertTrue(is_google_ai_mode_title("Google - Google Chrome"))
+        self.assertTrue(is_google_ai_mode_title("AI Mode - Google Search - Microsoft Edge"))
+        self.assertTrue(is_google_ai_mode_title("Chế độ AI - Tìm trên Google - Google Chrome"))
+
+    def test_rewrite_tests_prompt_contains_key_rules(self) -> None:
+        for token in (
+            "ccrp",
+            "fsaa",
+            "cpl",
+            "fpl",
+            "cnt probnp",
+            "fnt probnp",
+            "fctni",
+            "d-dimer",
+            "cp ag",
+            "felv",
+            "ehrlichia ab",
+            "anaplasma ab",
+            "babesia ab",
+            "leptospira ab",
+            "que test nhanh nhóm máu mèo vechek",
+            "que test nhanh combo kstm ehr ab-ana ab-babe ab-chw ag",
+            "hộp",
+        ):
+            self.assertIn(token, REWRITE_TESTS_PROMPT.lower())
+
+
+class TestDualAiUiButtons(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_overlay_has_separate_google_ai_and_in_app_gemini_buttons(self) -> None:
+        img = Image.new("RGB", (400, 300), (20, 30, 40))
+        snap = ScreenSnapshot(image=img, left=0, top=0, width=400, height=300)
+        overlay = SelectionOverlay(snap)
+        overlay._selection = QRect(10, 10, 100, 80)
+
+        google_calls: list[tuple[object, str]] = []
+        gemini_calls: list[tuple[object, str]] = []
+        overlay.google_ai_requested.connect(lambda im, q: google_calls.append((im, q)))
+        overlay.ai_requested.connect(lambda im, q: gemini_calls.append((im, q)))
+
+        overlay._toolbar.google_ai_btn.click()
+        self.assertEqual(len(google_calls), 1)
+        self.assertEqual(google_calls[0][1], "")
+        self.assertEqual(gemini_calls, [])
+
+        overlay2 = SelectionOverlay(snap)
+        overlay2._selection = QRect(10, 10, 100, 80)
+        overlay2.ai_requested.connect(lambda im, q: gemini_calls.append((im, q)))
+        overlay2._toolbar.ai_toggle_btn.click()
+        overlay2._toolbar.prompt_input.setText("Giải thích ảnh này")
+        overlay2._toolbar.send_ai_btn.click()
+        self.assertEqual(len(gemini_calls), 1)
+        self.assertEqual(gemini_calls[0][1], "Giải thích ảnh này")
+
+        overlay.deleteLater()
+        overlay2.deleteLater()
+
+    def test_result_window_asks_gemini_directly_in_app_even_with_legacy_ai_mode(self) -> None:
+        img = Image.new("RGB", (200, 150), (255, 255, 255))
+        cfg = AppConfig(ai_mode="google_ai_mode", gemini_api_key="fake-key")
+        win = ResultWindow(image=img, config=cfg)
+
+        with patch.object(win, "open_in_google_ai_mode") as mock_browser, patch("app.ui.result_window._AiWorker") as mock_worker_cls:
+            mock_worker = mock_worker_cls.return_value
+            mock_worker.isRunning.return_value = False
+
+            win.switch_to_ai_btn.click()
+            self.assertEqual(win.tabs.currentIndex(), 1)
+            mock_browser.assert_not_called()
+
+            win.ai_input.setText("Ảnh này là gì?")
+            win.ai_send_btn.click()
+            mock_browser.assert_not_called()
+            mock_worker_cls.assert_called_once()
+            mock_worker.start.assert_called_once()
+
+            win.open_browser_ai_btn.click()
+            mock_browser.assert_called_once_with("Ảnh này là gì?")
+
+        win.close()
+
+    def test_overlay_translate_button_and_compact_grid_layout(self) -> None:
+        from PySide6.QtWidgets import QGridLayout
+
+        img = Image.new("RGB", (400, 300), (20, 30, 40))
+        snap = ScreenSnapshot(image=img, left=0, top=0, width=400, height=300)
+        overlay = SelectionOverlay(snap)
+        overlay._selection = QRect(10, 10, 100, 80)
+
+        first_item = overlay._toolbar.layout().itemAt(0)
+        self.assertIsNotNone(first_item)
+        self.assertIsInstance(first_item.layout(), QGridLayout)
+        grid = first_item.layout()
+        self.assertEqual(grid.rowCount(), 2)
+        self.assertEqual(grid.columnCount(), 4)
+
+        translate_calls: list[object] = []
+        overlay.translate_requested.connect(translate_calls.append)
+        overlay._toolbar.translate_btn.click()
+        self.assertEqual(len(translate_calls), 1)
+        overlay.deleteLater()
+
+    def test_result_window_translate_button_triggers_en_vi_prompt(self) -> None:
+        img = Image.new("RGB", (200, 150), (255, 255, 255))
+        cfg = AppConfig(gemini_api_key="fake-key")
+        win = ResultWindow(image=img, config=cfg)
+
+        with patch("app.ui.result_window._AiWorker") as mock_worker_cls:
+            mock_worker = mock_worker_cls.return_value
+            mock_worker.isRunning.return_value = False
+
+            win.translate_btn.click()
+            self.assertEqual(win.tabs.currentIndex(), 1)
+            mock_worker_cls.assert_called_once()
+            self.assertEqual(mock_worker_cls.call_args.kwargs["question"], TRANSLATE_EN_VI_PROMPT)
+            mock_worker.start.assert_called_once()
+
+        win.close()
+
+
+class TestStartupAndPortablePaths(unittest.TestCase):
+    def test_get_tessdata_dir_source_and_frozen(self) -> None:
+        from app.startup import get_tessdata_dir
+
+        src_tessdata = get_tessdata_dir()
+        self.assertTrue((src_tessdata / "vie.traineddata").is_file())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_dir = Path(tmp) / "bundle"
+            tess_dir = exe_dir / "tessdata"
+            tess_dir.mkdir(parents=True)
+            fake_exe = exe_dir / "ScreenshotAI.exe"
+            with patch("sys.frozen", True, create=True), patch("sys.executable", str(fake_exe)):
+                resolved = get_tessdata_dir()
+                self.assertEqual(resolved.resolve(), tess_dir.resolve())
+
+    def test_get_startup_command_source_and_frozen(self) -> None:
+        from app.startup import get_startup_command
+
+        with patch("sys.frozen", True, create=True), patch("sys.executable", r"C:\Apps\ScreenshotAI\ScreenshotAI.exe"):
+            cmd = get_startup_command()
+            self.assertEqual(cmd, f'"{Path(r"C:\Apps\ScreenshotAI\ScreenshotAI.exe").resolve()}"')
+
+        cmd_src = get_startup_command()
+        self.assertIn("main.py", cmd_src)
+
+    def test_set_startup_enabled_writes_and_deletes_registry(self) -> None:
+        from app.startup import STARTUP_VALUE_NAME, set_startup_enabled
+
+        fake_key = MagicMock()
+        with (
+            patch("winreg.CreateKey") as mock_create,
+            patch("winreg.SetValueEx") as mock_set,
+            patch("winreg.OpenKey") as mock_open,
+            patch("winreg.DeleteValue") as mock_delete,
+        ):
+            mock_create.return_value.__enter__.return_value = fake_key
+            mock_open.return_value.__enter__.return_value = fake_key
+
+            ok, err = set_startup_enabled(True, command='"C:\\App\\ScreenshotAI.exe"')
+            self.assertTrue(ok)
+            self.assertEqual(err, "")
+            mock_set.assert_called_once()
+            self.assertEqual(mock_set.call_args.args[1], STARTUP_VALUE_NAME)
+            self.assertEqual(mock_set.call_args.args[4], '"C:\\App\\ScreenshotAI.exe"')
+
+            ok_off, err_off = set_startup_enabled(False)
+            self.assertTrue(ok_off)
+            self.assertEqual(err_off, "")
+            mock_delete.assert_called_once_with(fake_key, STARTUP_VALUE_NAME)
+
+    def test_settings_dialog_startup_checkbox_reflects_registry(self) -> None:
+        from app.ui.settings_dialog import SettingsDialog
+
+        with patch("app.ui.settings_dialog.is_startup_enabled", return_value=True):
+            dlg = SettingsDialog(AppConfig())
+            self.assertTrue(dlg.start_with_windows_enabled())
+            dlg.startup_checkbox.setChecked(False)
+            self.assertFalse(dlg.start_with_windows_enabled())
+            dlg.deleteLater()
+
+
+class TestGitHubUpdater(unittest.TestCase):
+    def test_normalize_github_repo(self) -> None:
+        from app.updater import normalize_github_repo
+
+        self.assertEqual(normalize_github_repo("alice/screenshot-ai"), "alice/screenshot-ai")
+        self.assertEqual(normalize_github_repo("https://github.com/alice/screenshot-ai"), "alice/screenshot-ai")
+        self.assertEqual(normalize_github_repo("https://github.com/alice/screenshot-ai.git"), "alice/screenshot-ai")
+        self.assertEqual(normalize_github_repo("github.com/alice/screenshot-ai/"), "alice/screenshot-ai")
+        self.assertEqual(normalize_github_repo("not-a-repo"), "")
+        self.assertEqual(normalize_github_repo("https://gitlab.com/alice/repo"), "")
+
+    def test_is_newer_version(self) -> None:
+        from app.updater import is_newer_version
+
+        self.assertTrue(is_newer_version("v1.0.1", "1.0.0"))
+        self.assertTrue(is_newer_version("1.10.0", "1.2.0"))
+        self.assertFalse(is_newer_version("v1.0.0", "1.0.0"))
+        self.assertFalse(is_newer_version("v0.9.9", "1.0.0"))
+
+    def test_check_for_update_parses_latest_release(self) -> None:
+        import io
+        import json
+        from app.updater import check_for_update
+
+        payload = json.dumps(
+            {
+                "tag_name": "v1.2.0",
+                "body": "Fix OCR and add auto-update",
+                "html_url": "https://github.com/alice/screenshot-ai/releases/tag/v1.2.0",
+                "assets": [
+                    {
+                        "name": "other.txt",
+                        "size": 100,
+                        "browser_download_url": "https://github.com/alice/screenshot-ai/releases/download/v1.2.0/other.txt",
+                    },
+                    {
+                        "name": "ScreenshotAI-Portable.zip",
+                        "size": 125000000,
+                        "browser_download_url": "https://github.com/alice/screenshot-ai/releases/download/v1.2.0/ScreenshotAI-Portable.zip",
+                    },
+                ],
+            }
+        ).encode("utf-8")
+
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = payload
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = False
+
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            update = check_for_update("https://github.com/alice/screenshot-ai", current_version="1.0.0")
+            self.assertIsNotNone(update)
+            assert update is not None
+            self.assertEqual(update.version, "1.2.0")
+            self.assertEqual(update.asset_name, "ScreenshotAI-Portable.zip")
+            self.assertEqual(update.asset_size, 125000000)
+
+        # Same version returns None
+        mock_resp2 = MagicMock()
+        mock_resp2.read.return_value = payload
+        mock_resp2.__enter__.return_value = mock_resp2
+        mock_resp2.__exit__.return_value = False
+        with patch("urllib.request.urlopen", return_value=mock_resp2):
+            self.assertIsNone(check_for_update("alice/screenshot-ai", current_version="1.2.0"))
+
+    def test_download_update_zip_verifies_contents_and_writes_updater_script(self) -> None:
+        import zipfile
+        from app.updater import UpdateInfo, download_update_zip, write_updater_script
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            source_zip = tmp_path / "source.zip"
+            with zipfile.ZipFile(source_zip, "w") as zf:
+                zf.writestr("ScreenshotAI/ScreenshotAI.exe", b"MZ-fake-exe")
+            zip_bytes = source_zip.read_bytes()
+
+            class _FakeStream:
+                def __init__(self, data: bytes) -> None:
+                    self._data = data
+                    self._pos = 0
+                    self.headers = {"Content-Length": str(len(data))}
+
+                def read(self, n: int = -1) -> bytes:
+                    if self._pos >= len(self._data):
+                        return b""
+                    chunk = self._data[self._pos : self._pos + n]
+                    self._pos += len(chunk)
+                    return chunk
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            info = UpdateInfo(
+                version="1.2.0",
+                tag_name="v1.2.0",
+                release_notes="",
+                asset_name="ScreenshotAI-Portable.zip",
+                download_url="https://github.com/alice/screenshot-ai/releases/download/v1.2.0/ScreenshotAI-Portable.zip",
+                asset_size=len(zip_bytes),
+                html_url="https://github.com/alice/screenshot-ai/releases/tag/v1.2.0",
+            )
+
+            dest_dir = tmp_path / "dl"
+            progress_events: list[tuple[int, int]] = []
+            with patch("urllib.request.urlopen", return_value=_FakeStream(zip_bytes)):
+                downloaded = download_update_zip(
+                    info,
+                    dest_dir=dest_dir,
+                    progress_cb=lambda d, t: progress_events.append((d, t)),
+                )
+
+            self.assertTrue(downloaded.is_file())
+            self.assertTrue(progress_events)
+            self.assertEqual(progress_events[-1], (len(zip_bytes), len(zip_bytes)))
+
+            script = write_updater_script(dest_dir)
+            self.assertTrue(script.is_file())
+            self.assertIn("Expand-Archive", script.read_text(encoding="utf-8"))
+
+    def test_settings_dialog_github_repo_validation(self) -> None:
+        from app.ui.settings_dialog import SettingsDialog
+
+        with patch("app.ui.settings_dialog.is_startup_enabled", return_value=False):
+            dlg = SettingsDialog(AppConfig(github_repo="https://github.com/alice/screenshot-ai"))
+            cfg = dlg.build_config()
+            self.assertEqual(cfg.github_repo, "alice/screenshot-ai")
+            self.assertTrue(cfg.auto_check_updates)
+            dlg.deleteLater()
+
+
+if __name__ == "__main__":
+    unittest.main()
