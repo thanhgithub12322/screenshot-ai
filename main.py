@@ -23,6 +23,7 @@ from app.ui.annotations import save_pil_image_dialog
 from app.ui.overlay import SelectionOverlay
 from app.ui.result_window import ResultWindow
 from app.ui.settings_dialog import SettingsDialog
+from app.ui.translate_window import TranslateWindow
 from app.ui.tray import TrayController, create_app_icon
 from app.ui.updater_ui import UpdateCoordinator
 
@@ -53,6 +54,7 @@ class ScreenshotAIApp(QObject):
         self._overlay: SelectionOverlay | None = None
         self._retired_overlays: list[SelectionOverlay] = []
         self._result_windows: list[ResultWindow] = []
+        self._translate_window: TranslateWindow | None = None
         self._ai_paster = GoogleAiModePaster(self)
         self._ai_paster.completed.connect(self._on_ai_paste_status)
         self._ai_paster.timed_out.connect(self._on_ai_paste_timeout)
@@ -68,12 +70,17 @@ class ScreenshotAIApp(QObject):
         self._secondary_hotkey_mgr = GlobalHotkeyManager(qt_app, hotkey_id=2)
         self._secondary_hotkey_mgr.triggered.connect(self.start_capture)
 
+        self._translate_hotkey_mgr = GlobalHotkeyManager(qt_app, hotkey_id=3)
+        self._translate_hotkey_mgr.triggered.connect(self.open_translator)
+
         self._tray = TrayController(
             self._config.hotkey,
             secondary_hotkey_label=self._config.secondary_hotkey,
+            translate_hotkey_label=self._config.translate_hotkey,
             parent=self,
         )
         self._tray.capture_requested.connect(self._start_capture_after_menu_close)
+        self._tray.translate_requested.connect(self.open_translator)
         self._tray.settings_requested.connect(self.open_settings)
         self._tray.check_update_requested.connect(self.check_for_updates)
         self._tray.quit_requested.connect(self.quit_app)
@@ -98,6 +105,11 @@ class ScreenshotAIApp(QObject):
             ok_sec, err_sec = self._secondary_hotkey_mgr.register(self._config.secondary_hotkey)
             if not ok_sec:
                 warnings.append(err_sec)
+
+        if self._config.translate_hotkey.strip():
+            ok_trans, err_trans = self._translate_hotkey_mgr.register(self._config.translate_hotkey)
+            if not ok_trans:
+                warnings.append(err_trans)
 
         if not warnings:
             capture_combo = (
@@ -235,6 +247,48 @@ class ScreenshotAIApp(QObject):
                 3000,
             )
 
+    def open_translator(self) -> None:
+        """Open or raise the standalone text translator window."""
+        if self._translate_window is not None:
+            self._translate_window.show()
+            self._translate_window.raise_()
+            self._translate_window.activateWindow()
+            self._translate_window.translator.source_edit.setFocus()
+            return
+
+        win = TranslateWindow(config=self._config)
+        win.open_settings_requested.connect(self.open_settings)
+        win.capture_requested.connect(self._start_capture_after_menu_close)
+        win.destroyed.connect(lambda _obj=None: setattr(self, "_translate_window", None))
+        self._translate_window = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        win.translator.source_edit.setFocus()
+
+    def _apply_optional_hotkey_change(
+        self,
+        mgr: GlobalHotkeyManager,
+        old_value: str,
+        new_value: str,
+        label: str,
+    ) -> str:
+        """Update an optional global hotkey, rolling back on registration failure."""
+        if new_value == old_value:
+            return new_value
+        if new_value:
+            ok, err = mgr.register(new_value)
+            if not ok:
+                QMessageBox.warning(None, f"Lỗi đăng ký {label}", err)
+                if old_value:
+                    mgr.register(old_value)
+                else:
+                    mgr.unregister()
+                return old_value
+        else:
+            mgr.unregister()
+        return new_value
+
     def open_settings(self) -> None:
         """Open the settings dialog and apply any changes."""
         dialog = SettingsDialog(self._config)
@@ -250,27 +304,33 @@ class ScreenshotAIApp(QObject):
                 self._hotkey_mgr.register(self._config.hotkey)
                 new_config.hotkey = self._config.hotkey
 
-        if new_config.secondary_hotkey != self._config.secondary_hotkey:
-            if new_config.secondary_hotkey:
-                ok_sec, err_sec = self._secondary_hotkey_mgr.register(new_config.secondary_hotkey)
-                if not ok_sec:
-                    QMessageBox.warning(None, "Lỗi đăng ký phím tắt chụp ảnh 2", err_sec)
-                    if self._config.secondary_hotkey:
-                        self._secondary_hotkey_mgr.register(self._config.secondary_hotkey)
-                    else:
-                        self._secondary_hotkey_mgr.unregister()
-                    new_config.secondary_hotkey = self._config.secondary_hotkey
-            else:
-                self._secondary_hotkey_mgr.unregister()
+        new_config.secondary_hotkey = self._apply_optional_hotkey_change(
+            self._secondary_hotkey_mgr,
+            self._config.secondary_hotkey,
+            new_config.secondary_hotkey,
+            "phím tắt chụp ảnh 2",
+        )
+        new_config.translate_hotkey = self._apply_optional_hotkey_change(
+            self._translate_hotkey_mgr,
+            self._config.translate_hotkey,
+            new_config.translate_hotkey,
+            "phím tắt Dịch văn bản",
+        )
 
         self._config = new_config
         save_config(self._config)
         startup_ok, startup_err = set_startup_enabled(dialog.start_with_windows_enabled())
         if not startup_ok and startup_err:
             QMessageBox.warning(None, "Lỗi khởi động cùng Windows", startup_err)
-        self._tray.update_hotkey_labels(self._config.hotkey, self._config.secondary_hotkey)
+        self._tray.update_hotkey_labels(
+            self._config.hotkey,
+            self._config.secondary_hotkey,
+            self._config.translate_hotkey,
+        )
         for win in self._result_windows:
             win.update_config(self._config)
+        if self._translate_window is not None:
+            self._translate_window.update_config(self._config)
 
     def check_for_updates(self) -> None:
         """Manually check GitHub Releases for a newer version."""
@@ -293,6 +353,7 @@ class ScreenshotAIApp(QObject):
         self._instance_server.close()
         self._hotkey_mgr.dispose()
         self._secondary_hotkey_mgr.dispose()
+        self._translate_hotkey_mgr.dispose()
         self._tray.hide()
         self._qt_app.quit()
 
@@ -318,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     _configure_logging()
     parser = argparse.ArgumentParser(description="Screenshot AI desktop utility")
     parser.add_argument("--capture", action="store_true", help="Open screenshot selection immediately on launch")
+    parser.add_argument("--translate", action="store_true", help="Open text translator window on launch")
     parser.add_argument("--settings", action="store_true", help="Open settings dialog on launch")
     args = parser.parse_args(argv)
 
@@ -330,6 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     controller = ScreenshotAIApp(qt_app)
     if args.settings:
         QTimer.singleShot(100, controller.open_settings)
+    elif args.translate:
+        QTimer.singleShot(100, controller.open_translator)
     elif args.capture:
         QTimer.singleShot(100, controller.start_capture)
 

@@ -35,6 +35,36 @@ QLabel#BadgeLabel {
     font-weight: 600;
 }
 
+QLabel#InfoBadge {
+    background-color: #1E1B4B;
+    border: 1px solid #4F46E5;
+    border-radius: 6px;
+    color: #C7D2FE;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QPushButton#ModeBtn {
+    background-color: #172033;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    color: #CBD5E1;
+    padding: 6px 12px;
+    font-weight: 600;
+}
+
+QPushButton#ModeBtn:hover {
+    background-color: #334155;
+    color: #FFFFFF;
+}
+
+QPushButton#ModeBtn:checked {
+    background-color: #4F46E5;
+    border-color: #818CF8;
+    color: #FFFFFF;
+}
+
 QPushButton {
     background-color: #1E293B;
     color: #F1F5F9;

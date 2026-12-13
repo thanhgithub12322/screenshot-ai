@@ -22,9 +22,11 @@ from app.ai_service import REWRITE_TESTS_PROMPT, TRANSLATE_EN_VI_PROMPT, ask_gem
 from app.browser_paste import GoogleAiModePaster
 from app.capture import pil_to_qpixmap
 from app.config import AppConfig
+from app.gemini_client import friendly_ai_error
 from app.ocr_service import extract_text
 from app.ui.annotations import ImageAnnotatorDialog, save_pil_image_dialog
 from app.ui.styles import APP_STYLESHEET
+from app.ui.translate_window import TranslatorWidget
 
 
 class _OcrWorker(QThread):
@@ -50,7 +52,7 @@ class _OcrWorker(QThread):
             )
             self.finished_ok.emit(text, engine)
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(_friendly_error(exc))
+            self.failed.emit(friendly_ai_error(exc))
 
 
 class _AiWorker(QThread):
@@ -90,29 +92,7 @@ class _AiWorker(QThread):
             )
             self.finished_ok.emit(self._display_question, answer)
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(_friendly_error(exc))
-
-
-def _friendly_error(exc: Exception) -> str:
-    """Convert raw SDK/network exceptions into clear user-facing messages."""
-    msg = str(exc).strip()
-    lower = msg.lower()
-    if "api_key" in lower or "api key" in lower or "permission_denied" in lower or "403" in lower:
-        return f"Lỗi xác thực Gemini API Key. Hãy kiểm tra lại Key trong Cài đặt (⚙️).\nChi tiết: {msg}"
-    if "429" in lower or "resource_exhausted" in lower or "quota" in lower:
-        return f"Gemini API đã vượt giới hạn lượt gọi (Quota/Rate limit). Hãy thử lại sau ít phút.\nChi tiết: {msg}"
-    if "404" in lower or "not_found" in lower or "no longer available" in lower:
-        return (
-            "Model Gemini hiện tại không còn được hỗ trợ hoặc không tồn tại. "
-            "Hãy đổi sang model mới (ví dụ: gemini-3.5-flash-lite) trong Cài đặt (⚙️).\n"
-            f"Chi tiết: {msg}"
-        )
-    if "503" in lower or "unavailable" in lower or "high demand" in lower:
-        return (
-            "Máy chủ Gemini đang quá tải tạm thời (503). Hãy thử lại sau vài giây hoặc đổi model khác trong Cài đặt (⚙️).\n"
-            f"Chi tiết: {msg}"
-        )
-    return msg or exc.__class__.__name__
+            self.failed.emit(friendly_ai_error(exc))
 
 
 class ResultWindow(QWidget):
@@ -221,10 +201,16 @@ class ResultWindow(QWidget):
         preview_layout.addLayout(info_col, 1)
         root.addWidget(preview_card)
 
-        # Tabs: OCR and Gemini AI
+        # Tabs: OCR, Gemini AI, and Text Translator
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_ocr_tab(), "📝 Image to Text (OCR)")
         self.tabs.addTab(self._build_ai_tab(), "✨ Hỏi Gemini AI")
+        self.translator_widget = TranslatorWidget(
+            self._config,
+            ocr_text_provider=lambda: self.ocr_text_edit.toPlainText(),
+            parent=self,
+        )
+        self.tabs.addTab(self.translator_widget, "🌐 Dịch văn bản")
         root.addWidget(self.tabs, 1)
 
     def _build_ocr_tab(self) -> QWidget:
@@ -365,6 +351,7 @@ class ResultWindow(QWidget):
         """Apply updated configuration to the active window."""
         self._config = config
         self.ai_model_badge.setText(config.gemini_model)
+        self.translator_widget.update_config(config)
 
     def start_ocr(self, explicit_mode: str | None = None) -> None:
         """Switch to OCR tab and extract text asynchronously."""
@@ -595,6 +582,7 @@ class ResultWindow(QWidget):
         self.move(x, y)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self.translator_widget.cleanup()
         for worker in (self._ocr_worker, self._ai_worker):
             if worker is not None and worker.isRunning():
                 worker.wait(1500)

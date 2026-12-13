@@ -20,8 +20,11 @@ echo [2/4] Tao icon ung dung...
 echo [3/4] Dong goi ban portable bang PyInstaller...
 "%PYTHON_EXE%" -m PyInstaller --noconfirm --clean ScreenshotAI.spec || exit /b 1
 
-echo [4/4] Tao file nen ZIP de gui sang may khac...
-powershell -NoProfile -Command "Compress-Archive -Path 'dist\ScreenshotAI\*' -DestinationPath 'dist\ScreenshotAI-Portable.zip' -Force" || exit /b 1
+echo [4/4] Tao goi ZIP portable, goi cap nhat nhanh va manifest SHA-256...
+"%PYTHON_EXE%" scripts\package_release.py --dist-dir dist\ScreenshotAI --output-dir dist || exit /b 1
 
 echo.
-echo Hoan tat! Ban co the gui thu muc dist\ScreenshotAI hoac file dist\ScreenshotAI-Portable.zip sang may tinh khac.
+echo Hoan tat! Da tao:
+echo   - dist\ScreenshotAI-Portable.zip (ban day du cho may moi)
+echo   - dist\app-core.zip (goi cap nhat nhanh chi chua phan thay doi)
+echo   - dist\update-manifest.json (bang SHA-256 doi chieu)

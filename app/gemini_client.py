@@ -60,3 +60,25 @@ def generate_with_fallback(
 
     assert last_exc is not None
     raise last_exc
+
+
+def friendly_ai_error(exc: Exception) -> str:
+    """Convert raw SDK/network exceptions into clear user-facing messages."""
+    msg = str(exc).strip()
+    lower = msg.lower()
+    if "api_key" in lower or "api key" in lower or "permission_denied" in lower or "403" in lower:
+        return f"Lỗi xác thực Gemini API Key. Hãy kiểm tra lại Key trong Cài đặt (⚙️).\nChi tiết: {msg}"
+    if "429" in lower or "resource_exhausted" in lower or "quota" in lower:
+        return f"Gemini API đã vượt giới hạn lượt gọi (Quota/Rate limit). Hãy thử lại sau ít phút.\nChi tiết: {msg}"
+    if "404" in lower or "not_found" in lower or "no longer available" in lower:
+        return (
+            "Model Gemini hiện tại không còn được hỗ trợ hoặc không tồn tại. "
+            "Hãy đổi sang model mới (ví dụ: gemini-3.5-flash-lite) trong Cài đặt (⚙️).\n"
+            f"Chi tiết: {msg}"
+        )
+    if "503" in lower or "unavailable" in lower or "high demand" in lower:
+        return (
+            "Máy chủ Gemini đang quá tải tạm thời (503). Hãy thử lại sau vài giây hoặc đổi model khác trong Cài đặt (⚙️).\n"
+            f"Chi tiết: {msg}"
+        )
+    return msg or exc.__class__.__name__

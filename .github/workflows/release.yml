@@ -35,14 +35,18 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m unittest discover -s tests -v
 
-      - name: Build app icon and portable ZIP
+      - name: Build app icon, portable ZIP, core patch, and SHA-256 manifest
         env:
           QT_QPA_PLATFORM: offscreen
         shell: pwsh
         run: |
+          $tag = "${{ github.ref_name }}"
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}"
+          }
           python -c "from pathlib import Path; from PySide6.QtWidgets import QApplication; from app.ui.tray import create_app_icon; app = QApplication([]); Path('assets').mkdir(exist_ok=True); create_app_icon().pixmap(64, 64).save('assets/app.ico', 'ICO')"
           python -m PyInstaller --noconfirm --clean ScreenshotAI.spec
-          Compress-Archive -Path 'dist\ScreenshotAI\*' -DestinationPath 'dist\ScreenshotAI-Portable.zip' -Force
+          python scripts/package_release.py --dist-dir dist/ScreenshotAI --output-dir dist --tag $tag
 
       - name: Publish GitHub Release
         env:
@@ -55,7 +59,7 @@ jobs:
           }
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "dist\ScreenshotAI-Portable.zip" --clobber
+            gh release upload $tag "dist\ScreenshotAI-Portable.zip" "dist\app-core.zip" "dist\update-manifest.json" --clobber
           } else {
-            gh release create $tag "dist\ScreenshotAI-Portable.zip" --title "Screenshot AI $tag" --generate-notes
+            gh release create $tag "dist\ScreenshotAI-Portable.zip" "dist\app-core.zip" "dist\update-manifest.json" --title "Screenshot AI $tag" --generate-notes
           }

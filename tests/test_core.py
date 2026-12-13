@@ -516,7 +516,203 @@ class TestGitHubUpdater(unittest.TestCase):
 
             script = write_updater_script(dest_dir)
             self.assertTrue(script.is_file())
-            self.assertIn("Expand-Archive", script.read_text(encoding="utf-8"))
+            script_text = script.read_text(encoding="utf-8")
+            self.assertIn("StagingDir", script_text)
+            self.assertIn("File]::Copy", script_text)
+
+    def test_package_release_assets_and_incremental_manifest_selection(self) -> None:
+        import json
+        import zipfile
+        from app.updater import _select_portable_zip_asset, check_for_update
+        from scripts.package_release import package_release_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            old_dir = tmp_path / "installed"
+            (old_dir / "_internal").mkdir(parents=True)
+            (old_dir / "ScreenshotAI.exe").write_bytes(b"old-exe")
+            (old_dir / "_internal" / "base_library.zip").write_bytes(b"same-base")
+            (old_dir / "_internal" / "qt.dll").write_bytes(b"same-qt-dll")
+            (old_dir / "_internal" / "stale.dll").write_bytes(b"stale-dll")
+
+            new_dir = tmp_path / "new_dist"
+            (new_dir / "_internal").mkdir(parents=True)
+            (new_dir / "ScreenshotAI.exe").write_bytes(b"new-exe-v120")
+            (new_dir / "_internal" / "base_library.zip").write_bytes(b"same-base")
+            (new_dir / "_internal" / "qt.dll").write_bytes(b"same-qt-dll")
+
+            out_dir = tmp_path / "release_out"
+            portable_zip, core_zip, manifest_path = package_release_assets(
+                dist_dir=new_dir,
+                output_dir=out_dir,
+                version="1.2.0",
+                tag_name="v1.2.0",
+            )
+            self.assertTrue(portable_zip.is_file())
+            self.assertTrue(core_zip.is_file())
+            self.assertTrue(manifest_path.is_file())
+
+            with zipfile.ZipFile(core_zip, "r") as zf:
+                self.assertEqual(sorted(zf.namelist()), ["ScreenshotAI.exe", "_internal/base_library.zip"])
+
+            manifest_bytes = manifest_path.read_bytes()
+            assets = [
+                {
+                    "name": "app-core.zip",
+                    "size": core_zip.stat().st_size,
+                    "browser_download_url": "https://github.com/alice/screenshot-ai/releases/download/v1.2.0/app-core.zip",
+                },
+                {
+                    "name": "ScreenshotAI-Portable.zip",
+                    "size": portable_zip.stat().st_size,
+                    "browser_download_url": "https://github.com/alice/screenshot-ai/releases/download/v1.2.0/ScreenshotAI-Portable.zip",
+                },
+                {
+                    "name": "update-manifest.json",
+                    "size": len(manifest_bytes),
+                    "browser_download_url": "https://github.com/alice/screenshot-ai/releases/download/v1.2.0/update-manifest.json",
+                },
+            ]
+            # Legacy v1.1.0 clients must still pick ScreenshotAI-Portable.zip instead of app-core.zip
+            legacy_pick = _select_portable_zip_asset(assets)
+            self.assertIsNotNone(legacy_pick)
+            assert legacy_pick is not None
+            self.assertEqual(legacy_pick["name"], "ScreenshotAI-Portable.zip")
+
+            release_payload = json.dumps(
+                {
+                    "tag_name": "v1.2.0",
+                    "body": "Fast incremental update",
+                    "html_url": "https://github.com/alice/screenshot-ai/releases/tag/v1.2.0",
+                    "assets": assets,
+                }
+            ).encode("utf-8")
+
+            def _fake_urlopen(req, **_kwargs):
+                url = getattr(req, "full_url", str(req))
+                resp = MagicMock()
+                resp.read.return_value = manifest_bytes if "update-manifest.json" in url else release_payload
+                resp.__enter__.return_value = resp
+                resp.__exit__.return_value = False
+                return resp
+
+            with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                update = check_for_update("alice/screenshot-ai", current_version="1.1.0", install_dir=old_dir)
+
+            self.assertIsNotNone(update)
+            assert update is not None
+            self.assertTrue(update.is_incremental)
+            self.assertEqual(update.asset_name, "app-core.zip")
+            self.assertEqual(update.needed_paths, ("ScreenshotAI.exe",))
+            self.assertEqual(update.delete_paths, ("_internal/stale.dll",))
+
+            # If a DLL in _internal changed, check_for_update falls back to full ZIP while keeping needed_paths diff
+            (old_dir / "_internal" / "qt.dll").write_bytes(b"different-qt-dll")
+            with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                full_update = check_for_update("alice/screenshot-ai", current_version="1.1.0", install_dir=old_dir)
+
+            self.assertIsNotNone(full_update)
+            assert full_update is not None
+            self.assertFalse(full_update.is_incremental)
+            self.assertEqual(full_update.asset_name, "ScreenshotAI-Portable.zip")
+            self.assertEqual(sorted(full_update.needed_paths), ["ScreenshotAI.exe", "_internal/qt.dll"])
+
+    def test_prepare_staged_update_extracts_needed_and_verifies_sha256(self) -> None:
+        import json
+        from app.updater import STAGING_DELETE_LIST_NAME, UpdateInfo, prepare_staged_update
+        from scripts.package_release import package_release_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist_dir = tmp_path / "dist"
+            (dist_dir / "_internal").mkdir(parents=True)
+            (dist_dir / "ScreenshotAI.exe").write_bytes(b"exe-bytes")
+            (dist_dir / "_internal" / "base_library.zip").write_bytes(b"base-bytes")
+            (dist_dir / "_internal" / "unchanged.dll").write_bytes(b"dll-bytes")
+
+            portable_zip, core_zip, manifest_path = package_release_assets(
+                dist_dir=dist_dir,
+                output_dir=tmp_path / "out",
+                version="1.2.0",
+                tag_name="v1.2.0",
+            )
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            update = UpdateInfo(
+                version="1.2.0",
+                tag_name="v1.2.0",
+                release_notes="",
+                asset_name="app-core.zip",
+                download_url="https://example.com/app-core.zip",
+                asset_size=core_zip.stat().st_size,
+                html_url="https://example.com",
+                is_incremental=True,
+                manifest_files=manifest["files"],
+                needed_paths=("ScreenshotAI.exe",),
+                delete_paths=("_internal/obsolete.dll",),
+            )
+            staging = prepare_staged_update(core_zip, update, staging_dir=tmp_path / "staging")
+            self.assertTrue((staging / "ScreenshotAI.exe").is_file())
+            self.assertFalse((staging / "_internal" / "base_library.zip").exists())
+            self.assertEqual(
+                (staging / STAGING_DELETE_LIST_NAME).read_text(encoding="utf-8").strip(),
+                "_internal/obsolete.dll",
+            )
+
+            # Tampered hash must raise RuntimeError before closing the app
+            bad_manifest = dict(manifest["files"])
+            bad_manifest["ScreenshotAI.exe"] = {"sha256": "0" * 64, "size": len(b"exe-bytes")}
+            bad_update = UpdateInfo(
+                version="1.2.0",
+                tag_name="v1.2.0",
+                release_notes="",
+                asset_name="ScreenshotAI-Portable.zip",
+                download_url="https://example.com/ScreenshotAI-Portable.zip",
+                asset_size=portable_zip.stat().st_size,
+                html_url="https://example.com",
+                is_incremental=False,
+                manifest_files=bad_manifest,
+                needed_paths=("ScreenshotAI.exe",),
+            )
+            with self.assertRaises(RuntimeError):
+                prepare_staged_update(portable_zip, bad_update, staging_dir=tmp_path / "staging_bad")
+
+    def test_launch_windows_updater_omits_detached_process_flag(self) -> None:
+        import subprocess
+        from app.updater import launch_windows_updater
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            zip_path = tmp_path / "update.zip"
+            zip_path.write_bytes(b"zip")
+            staging_dir = tmp_path / "staging"
+            staging_dir.mkdir()
+            install_dir = tmp_path / "install"
+            install_dir.mkdir()
+            log_dir = tmp_path / "logs"
+
+            with patch("sys.platform", "win32"), patch("subprocess.Popen") as mock_popen:
+                launch_windows_updater(
+                    zip_path=zip_path,
+                    install_dir=install_dir,
+                    exe_name="ScreenshotAI.exe",
+                    current_pid=12345,
+                    log_dir=log_dir,
+                    staging_dir=staging_dir,
+                )
+
+            mock_popen.assert_called_once()
+            kwargs = mock_popen.call_args.kwargs
+            flags = kwargs["creationflags"]
+            self.assertEqual(flags & getattr(subprocess, "DETACHED_PROCESS", 0x00000008), 0)
+            self.assertNotEqual(flags & getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000), 0)
+            self.assertNotEqual(flags & getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200), 0)
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            cmd = mock_popen.call_args.args[0]
+            self.assertIn("-StagingDir", cmd)
+            self.assertIn(str(staging_dir), cmd)
 
     def test_settings_dialog_github_repo_validation(self) -> None:
         from app.ui.settings_dialog import SettingsDialog
@@ -782,10 +978,187 @@ class TestColorPicker(unittest.TestCase):
             dlg = SettingsDialog(cfg)
             self.assertEqual(dlg.hotkey_input.text(), "Ctrl+Shift+Q")
             self.assertEqual(dlg.secondary_hotkey_input.text(), "Alt+Q")
+            self.assertEqual(dlg.translate_hotkey_input.text(), "")
             dlg.secondary_hotkey_input.setText("Alt+S")
+            dlg.translate_hotkey_input.setText("Ctrl+Alt+T")
             built = dlg.build_config()
             self.assertEqual(built.secondary_hotkey, "Alt+S")
+            self.assertEqual(built.translate_hotkey, "Ctrl+Alt+T")
             dlg.deleteLater()
+
+
+class TestCustomHotkeysAndTextTranslation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_parse_expanded_and_standalone_hotkeys(self) -> None:
+        from app.hotkey import MOD_WIN, parse_hotkey, qt_key_to_hotkey_string
+
+        mods_tick, vk_tick = parse_hotkey("Ctrl+Alt+`")
+        self.assertEqual(mods_tick, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT)
+        self.assertEqual(vk_tick, 0xC0)
+
+        mods_f16, vk_f16 = parse_hotkey("Shift+F16")
+        self.assertEqual(mods_f16, MOD_SHIFT | MOD_NOREPEAT)
+        self.assertEqual(vk_f16, 0x7F)
+
+        mods_num, vk_num = parse_hotkey("Win+Shift+Numpad5")
+        self.assertEqual(mods_num, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT)
+        self.assertEqual(vk_num, 0x65)
+
+        mods_prt, vk_prt = parse_hotkey("PrintScreen")
+        self.assertEqual(mods_prt, MOD_NOREPEAT)
+        self.assertEqual(vk_prt, 0x2C)
+
+        mods_f9, vk_f9 = parse_hotkey("F9")
+        self.assertEqual(mods_f9, MOD_NOREPEAT)
+        self.assertEqual(vk_f9, 0x78)
+
+        self.assertIsNone(qt_key_to_hotkey_string(Qt.Key.Key_Control, Qt.KeyboardModifier.ControlModifier))
+        self.assertEqual(
+            qt_key_to_hotkey_string(
+                Qt.Key.Key_D,
+                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier,
+            ),
+            "Ctrl+Alt+D",
+        )
+        # Shifted number key via native_vk on Windows
+        self.assertEqual(
+            qt_key_to_hotkey_string(
+                Qt.Key.Key_Exclam,
+                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+                native_vk=0x31,
+            ),
+            "Ctrl+Shift+1",
+        )
+
+    def test_hotkey_recorder_captures_arbitrary_keys_and_cancels_on_esc(self) -> None:
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtCore import QEvent
+        from app.ui.settings_dialog import SettingsDialog
+
+        with patch("app.ui.settings_dialog.is_startup_enabled", return_value=False):
+            dlg = SettingsDialog(AppConfig(hotkey="Ctrl+Shift+Q"))
+            rec = dlg.hotkey_input
+
+            rec.start_recording()
+            self.assertTrue(rec.is_recording())
+
+            # Press ESC -> cancels and restores previous hotkey
+            esc_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+            rec.keyPressEvent(esc_ev)
+            self.assertFalse(rec.is_recording())
+            self.assertEqual(rec.text(), "Ctrl+Shift+Q")
+
+            # Record single invalid letter 'Q' -> emits error and stays recording
+            errors: list[str] = []
+            rec.recording_error.connect(errors.append)
+            rec.start_recording()
+            bad_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier)
+            rec.keyPressEvent(bad_ev)
+            self.assertTrue(rec.is_recording())
+            self.assertTrue(any(errors))
+
+            # Record arbitrary combination Ctrl+Alt+;
+            good_ev = QKeyEvent(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_Semicolon,
+                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier,
+            )
+            rec.keyPressEvent(good_ev)
+            self.assertFalse(rec.is_recording())
+            self.assertEqual(rec.text(), "Ctrl+Alt+;")
+            self.assertEqual(dlg.build_config().hotkey, "Ctrl+Alt+;")
+            dlg.deleteLater()
+
+    @patch("app.translate_service.genai.Client")
+    def test_translate_text_with_gemini_all_three_modes(self, mock_client_cls: MagicMock) -> None:
+        from app.translate_service import translate_text
+
+        mock_client = mock_client_cls.return_value
+        mock_client.models.generate_content.side_effect = [
+            MagicMock(text="Xin chào thế giới"),
+            MagicMock(text="Hello world"),
+            MagicMock(text="[LANG: Tiếng Nhật]\nXin chào buổi sáng"),
+        ]
+
+        r_en_vi = translate_text("Hello world", mode="en_vi", api_key="fake-key", model="gemini-3.5-flash-lite")
+        self.assertEqual(r_en_vi.translated_text, "Xin chào thế giới")
+        self.assertEqual(r_en_vi.mode, "en_vi")
+        self.assertEqual(r_en_vi.engine_label, "Gemini (gemini-3.5-flash-lite)")
+
+        r_vi_en = translate_text("Xin chào thế giới", mode="vi_en", api_key="fake-key", model="gemini-3.5-flash-lite")
+        self.assertEqual(r_vi_en.translated_text, "Hello world")
+        self.assertEqual(r_vi_en.mode, "vi_en")
+
+        r_auto = translate_text("おはようございます", mode="auto_vi", api_key="fake-key", model="gemini-3.5-flash-lite")
+        self.assertEqual(r_auto.translated_text, "Xin chào buổi sáng")
+        self.assertEqual(r_auto.detected_language, "Tiếng Nhật")
+        self.assertEqual(r_auto.mode, "auto_vi")
+
+    def test_translate_text_google_free_fallback_when_no_api_key(self) -> None:
+        import json
+        from app.translate_service import translate_text
+
+        payload = json.dumps(
+            [
+                [["Xin chào ", "안녕하세요 ", None, None, 1], ["tất cả mọi người", "여러분", None, None, 1]],
+                None,
+                "ko",
+            ]
+        ).encode("utf-8")
+
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = payload
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = False
+
+        with patch("app.translate_service.urllib.request.urlopen", return_value=mock_resp) as mock_open:
+            result = translate_text("안녕하세요 여러분", mode="auto_vi", api_key="")
+
+        mock_open.assert_called_once()
+        self.assertEqual(result.translated_text, "Xin chào tất cả mọi người")
+        self.assertEqual(result.detected_language, "Tiếng Hàn")
+        self.assertEqual(result.engine_label, "Google Dịch (Miễn phí)")
+
+        with self.assertRaises(ValueError):
+            translate_text("   ", mode="en_vi")
+
+    def test_translator_ui_and_result_window_integration(self) -> None:
+        from app.ui.translate_window import TranslateWindow
+
+        img = Image.new("RGB", (200, 150), (255, 255, 255))
+        win = ResultWindow(image=img, config=AppConfig())
+        self.assertEqual(win.tabs.count(), 3)
+
+        translator = win.translator_widget
+        self.assertEqual(translator.current_mode(), "en_vi")
+        translator.mode_vi_en_btn.click()
+        self.assertEqual(translator.current_mode(), "vi_en")
+        translator.mode_auto_vi_btn.click()
+        self.assertEqual(translator.current_mode(), "auto_vi")
+
+        # Import OCR text into translator tab
+        win.ocr_text_edit.setPlainText("Good morning")
+        assert translator.import_ocr_btn is not None
+        translator.import_ocr_btn.click()
+        self.assertEqual(translator.source_edit.toPlainText(), "Good morning")
+
+        # Swap EN <-> VI moves output to source and switches mode
+        translator.set_mode("en_vi")
+        translator.target_edit.setPlainText("Chào buổi sáng")
+        translator.swap_btn.click()
+        self.assertEqual(translator.current_mode(), "vi_en")
+        self.assertEqual(translator.source_edit.toPlainText(), "Chào buổi sáng")
+        win.close()
+
+        standalone = TranslateWindow(config=AppConfig())
+        self.assertEqual(standalone.translator.current_mode(), "en_vi")
+        standalone.close()
 
 
 if __name__ == "__main__":

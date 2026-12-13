@@ -28,7 +28,10 @@ a = Analysis(
     runtime_hooks=[],
     excludes=[
         "cv2",
+        "numpy",
         "onnxruntime",
+        "pytest",
+        "_pytest",
         "rapidocr",
         "tkinter",
         "PySide6.QtWebEngine",

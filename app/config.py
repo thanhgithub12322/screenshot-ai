@@ -49,6 +49,7 @@ class AppConfig:
 
     hotkey: str = "Ctrl+Shift+Q"
     secondary_hotkey: str = "Alt+Q"
+    translate_hotkey: str = ""
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
     ocr_mode: str = "auto"
