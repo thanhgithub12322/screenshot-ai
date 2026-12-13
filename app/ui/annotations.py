@@ -38,8 +38,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.config import DEFAULT_UI_THEME
 from app.ui.color_picker import format_color_for_modifiers, rgb_to_css_hsl, rgb_to_css_rgb, rgb_to_hex
-from app.ui.styles import APP_STYLESHEET
+from app.ui.styles import build_stylesheet, get_theme
 
 
 class DrawTool(Enum):
@@ -504,6 +505,7 @@ def paint_color_probe_badge(
     copied_note: str = "",
     source_pixmap: QPixmap | None = None,
     sample_point: tuple[int, int] | None = None,
+    theme_key: str = DEFAULT_UI_THEME,
 ) -> None:
     """Draw a floating color-checker card with optional mini pixel loupe and HEX/RGB/HSL readout."""
     r, g, b = rgb
@@ -533,11 +535,13 @@ def paint_color_probe_badge(
         y = cursor_pos.y() - offset - card_h
     y = max(bounds.top() + 8, min(y, bounds.bottom() - card_h - 8))
 
+    theme = get_theme(theme_key)
     card_rect = QRect(x, y, card_w, card_h)
     painter.save()
-    painter.setPen(QPen(QColor("#38BDF8"), 1.5))
-    painter.setBrush(QColor(15, 23, 42, 238))
-    painter.drawRoundedRect(card_rect, 10, 10)
+    painter.setPen(QPen(QColor(theme.overlay_pill_border), 1.5))
+    r_bg, g_bg, b_bg, a_bg = theme.overlay_pill_rgba
+    painter.setBrush(QColor(r_bg, g_bg, b_bg, max(a_bg, 236)))
+    painter.drawRoundedRect(card_rect, 12, 12)
 
     if has_loupe and source_pixmap is not None and sample_point is not None:
         px_x, px_y = sample_point
@@ -624,9 +628,16 @@ class DrawingToolbar(QWidget):
     redo_clicked = Signal()
     clear_clicked = Signal()
 
-    def __init__(self, parent: QWidget | None = None, *, include_select: bool = True) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        include_select: bool = True,
+        theme_key: str = DEFAULT_UI_THEME,
+    ) -> None:
         super().__init__(parent)
         self._include_select = include_select
+        self._theme = get_theme(theme_key)
         self._current_tool = DrawTool.SELECT if include_select else DrawTool.PEN
         self._current_color = QColor("#EF4444")
         self._current_width = 4
@@ -753,7 +764,7 @@ class DrawingToolbar(QWidget):
         sep.setFrameShape(QFrame.Shape.VLine)
         sep.setFixedWidth(1)
         sep.setFixedHeight(20)
-        sep.setStyleSheet("background-color: #334155; border: none;")
+        sep.setStyleSheet("background-color: #CBD5E1; border: none;")
         return sep
 
     def current_tool(self) -> DrawTool:
@@ -809,12 +820,12 @@ class DrawingToolbar(QWidget):
             is_selected = qcolor.rgb() == cur_rgb
             matched_preset = matched_preset or is_selected
             btn.setChecked(is_selected)
-            border = "#FFFFFF" if is_selected else "#475569"
-            border_w = "2px" if is_selected else "1px"
+            border = self._theme.focus_border if is_selected else self._theme.border
+            border_w = "2px" if is_selected else "1.5px"
             btn.setStyleSheet(
                 f"QPushButton {{ background-color: {qcolor.name()}; border: {border_w} solid {border}; "
                 "border-radius: 10px; padding: 0px; }}"
-                f"QPushButton:hover {{ border: 2px solid #CBD5E1; }}"
+                f"QPushButton:hover {{ border: 2px solid {self._theme.overlay_border}; }}"
             )
         if matched_preset:
             self.custom_color_btn.setStyleSheet("")
@@ -1060,12 +1071,19 @@ class _AnnotatorCanvas(QWidget):
 class ImageAnnotatorDialog(QDialog):
     """Modal annotation editor launched from ResultWindow to draw on captured screenshots."""
 
-    def __init__(self, image: Image.Image, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        image: Image.Image,
+        parent: QWidget | None = None,
+        *,
+        theme_key: str = DEFAULT_UI_THEME,
+    ) -> None:
         super().__init__(parent)
         self._base_image = image
         self._result_image = image
+        theme = get_theme(theme_key)
         self.setWindowTitle("Vẽ & Ghi chú ảnh — Screenshot AI")
-        self.setStyleSheet(APP_STYLESHEET)
+        self.setStyleSheet(build_stylesheet(theme.key))
         self.resize(860, 660)
 
         root = QVBoxLayout(self)
@@ -1079,7 +1097,7 @@ class ImageAnnotatorDialog(QDialog):
         top_layout.setContentsMargins(10, 8, 10, 8)
         top_layout.setSpacing(10)
 
-        self.toolbar = DrawingToolbar(self, include_select=False)
+        self.toolbar = DrawingToolbar(self, include_select=False, theme_key=theme.key)
         top_layout.addWidget(self.toolbar, 1)
 
         zoom_col = QVBoxLayout()
@@ -1111,7 +1129,9 @@ class ImageAnnotatorDialog(QDialog):
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(False)
         self.scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.scroll_area.setStyleSheet("QScrollArea { background-color: #0B1120; border: 1px solid #334155; border-radius: 8px; }")
+        self.scroll_area.setStyleSheet(
+            f"QScrollArea {{ background-color: {theme.window_bg}; border: 1.5px solid {theme.border}; border-radius: 12px; }}"
+        )
         self.canvas = _AnnotatorCanvas(image, self.toolbar, self)
         self.scroll_area.setWidget(self.canvas)
         root.addWidget(self.scroll_area, 1)

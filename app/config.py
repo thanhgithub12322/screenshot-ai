@@ -42,6 +42,16 @@ AI_MODES = {
     "gemini_api": "Hỏi trực tiếp trong app bằng Gemini API",
 }
 
+DEFAULT_UI_THEME = "lavender_blue"
+UI_THEME_KEYS: tuple[str, ...] = (
+    "lavender_blue",
+    "peach_coral",
+    "sage_beige",
+    "pink_lilac",
+    "sky_mint",
+    "dark_neon",
+)
+
 
 @dataclass
 class AppConfig:
@@ -50,11 +60,13 @@ class AppConfig:
     hotkey: str = "Ctrl+Shift+Q"
     secondary_hotkey: str = "Alt+Q"
     translate_hotkey: str = ""
+    selection_translate_hotkey: str = "Alt+W"
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
     ocr_mode: str = "auto"
     ai_mode: str = "google_ai_mode"
     response_language: str = "Tiếng Việt"
+    ui_theme: str = DEFAULT_UI_THEME
     github_repo: str = DEFAULT_GITHUB_REPO
     auto_check_updates: bool = True
 
@@ -86,6 +98,8 @@ def load_config(path: Path = CONFIG_FILE) -> AppConfig:
     filtered = {k: raw[k] for k in defaults if k in raw and isinstance(raw[k], type(defaults[k]))}
     if filtered.get("ai_mode") not in AI_MODES:
         filtered["ai_mode"] = AppConfig.ai_mode
+    if filtered.get("ui_theme") not in UI_THEME_KEYS:
+        filtered["ui_theme"] = DEFAULT_UI_THEME
     return AppConfig(**filtered)
 
 

@@ -9,8 +9,8 @@ import time
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import QObject, QTimer
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QObject, QPoint, QTimer
+from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
@@ -18,9 +18,11 @@ from app.browser_paste import GoogleAiModePaster
 from app.capture import capture_virtual_screen, pil_to_qpixmap
 from app.config import CONFIG_DIR, AppConfig, load_config, save_config
 from app.hotkey import GlobalHotkeyManager
+from app.selection_grabber import SelectionTextGrabber
 from app.startup import set_startup_enabled
 from app.ui.annotations import save_pil_image_dialog
 from app.ui.overlay import SelectionOverlay
+from app.ui.quick_translate_popup import QuickTranslatePopup
 from app.ui.result_window import ResultWindow
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.translate_window import TranslateWindow
@@ -55,6 +57,9 @@ class ScreenshotAIApp(QObject):
         self._retired_overlays: list[SelectionOverlay] = []
         self._result_windows: list[ResultWindow] = []
         self._translate_window: TranslateWindow | None = None
+        self._quick_popup: QuickTranslatePopup | None = None
+        self._selection_grabber = SelectionTextGrabber(self)
+        self._selection_grabber.captured.connect(self._on_selection_captured)
         self._ai_paster = GoogleAiModePaster(self)
         self._ai_paster.completed.connect(self._on_ai_paste_status)
         self._ai_paster.timed_out.connect(self._on_ai_paste_timeout)
@@ -73,12 +78,18 @@ class ScreenshotAIApp(QObject):
         self._translate_hotkey_mgr = GlobalHotkeyManager(qt_app, hotkey_id=3)
         self._translate_hotkey_mgr.triggered.connect(self.open_translator)
 
+        self._selection_translate_hotkey_mgr = GlobalHotkeyManager(qt_app, hotkey_id=4)
+        self._selection_translate_hotkey_mgr.triggered.connect(self.translate_selected_text)
+
         self._tray = TrayController(
             self._config.hotkey,
             secondary_hotkey_label=self._config.secondary_hotkey,
             translate_hotkey_label=self._config.translate_hotkey,
+            selection_translate_hotkey_label=self._config.selection_translate_hotkey,
+            theme_key=self._config.ui_theme,
             parent=self,
         )
+        self._qt_app.setWindowIcon(create_app_icon(self._config.ui_theme))
         self._tray.capture_requested.connect(self._start_capture_after_menu_close)
         self._tray.translate_requested.connect(self.open_translator)
         self._tray.settings_requested.connect(self.open_settings)
@@ -111,6 +122,13 @@ class ScreenshotAIApp(QObject):
             if not ok_trans:
                 warnings.append(err_trans)
 
+        if self._config.selection_translate_hotkey.strip():
+            ok_sel, err_sel = self._selection_translate_hotkey_mgr.register(
+                self._config.selection_translate_hotkey
+            )
+            if not ok_sel:
+                warnings.append(err_sel)
+
         if not warnings:
             capture_combo = (
                 f"{self._config.hotkey} / {self._config.secondary_hotkey}"
@@ -142,9 +160,10 @@ class ScreenshotAIApp(QObject):
             return
 
         snapshot = capture_virtual_screen()
-        overlay = SelectionOverlay(snapshot)
+        overlay = SelectionOverlay(snapshot, theme_key=self._config.ui_theme)
         overlay.ocr_requested.connect(self._handle_ocr)
         overlay.translate_requested.connect(self._handle_translate)
+        overlay.ocr_translate_requested.connect(self._handle_ocr_translate)
         overlay.rewrite_tests_requested.connect(self._handle_rewrite_tests)
         overlay.google_ai_requested.connect(self._handle_google_ai)
         overlay.ai_requested.connect(self._handle_ai)
@@ -192,6 +211,11 @@ class ScreenshotAIApp(QObject):
         self._retire_overlay()
         win = self._create_result_window(image)
         win.start_translate_en_vi()
+
+    def _handle_ocr_translate(self, image: Image.Image, mode: str) -> None:
+        self._retire_overlay()
+        win = self._create_result_window(image)
+        win.start_ocr_and_translate(mode, force_ocr=True)
 
     def _handle_rewrite_tests(self, image: Image.Image) -> None:
         self._retire_overlay()
@@ -246,6 +270,22 @@ class ScreenshotAIApp(QObject):
                 QSystemTrayIcon.MessageIcon.Information,
                 3000,
             )
+
+    def translate_selected_text(self) -> None:
+        """Grab the currently highlighted text in the active app and popup smart translation."""
+        if self._overlay is not None:
+            return
+        self._selection_grabber.grab(QCursor.pos())
+
+    def _on_selection_captured(self, text: str, cursor_pos: QPoint) -> None:
+        popup = self._quick_popup
+        if popup is None:
+            popup = QuickTranslatePopup(config=self._config)
+            popup.destroyed.connect(lambda _obj=None: setattr(self, "_quick_popup", None))
+            self._quick_popup = popup
+        else:
+            popup.update_config(self._config)
+        popup.show_for_text(text, anchor_pos=cursor_pos)
 
     def open_translator(self) -> None:
         """Open or raise the standalone text translator window."""
@@ -316,6 +356,12 @@ class ScreenshotAIApp(QObject):
             new_config.translate_hotkey,
             "phím tắt Dịch văn bản",
         )
+        new_config.selection_translate_hotkey = self._apply_optional_hotkey_change(
+            self._selection_translate_hotkey_mgr,
+            self._config.selection_translate_hotkey,
+            new_config.selection_translate_hotkey,
+            "phím tắt Dịch chữ bôi đen",
+        )
 
         self._config = new_config
         save_config(self._config)
@@ -326,11 +372,16 @@ class ScreenshotAIApp(QObject):
             self._config.hotkey,
             self._config.secondary_hotkey,
             self._config.translate_hotkey,
+            self._config.selection_translate_hotkey,
         )
+        self._tray.update_theme(self._config.ui_theme)
+        self._qt_app.setWindowIcon(create_app_icon(self._config.ui_theme))
         for win in self._result_windows:
             win.update_config(self._config)
         if self._translate_window is not None:
             self._translate_window.update_config(self._config)
+        if self._quick_popup is not None:
+            self._quick_popup.update_config(self._config)
 
     def check_for_updates(self) -> None:
         """Manually check GitHub Releases for a newer version."""
@@ -351,9 +402,11 @@ class ScreenshotAIApp(QObject):
     def quit_app(self) -> None:
         """Clean up hotkeys and exit the application."""
         self._instance_server.close()
+        self._selection_grabber.cancel()
         self._hotkey_mgr.dispose()
         self._secondary_hotkey_mgr.dispose()
         self._translate_hotkey_mgr.dispose()
+        self._selection_translate_hotkey_mgr.dispose()
         self._tray.hide()
         self._qt_app.quit()
 

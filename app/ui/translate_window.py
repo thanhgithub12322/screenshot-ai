@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
@@ -9,10 +10,13 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -20,7 +24,62 @@ from PySide6.QtWidgets import (
 from app.config import AppConfig
 from app.gemini_client import friendly_ai_error
 from app.translate_service import TRANSLATION_MODES, TranslationResult, translate_text
-from app.ui.styles import APP_STYLESHEET
+from app.ui.styles import build_stylesheet
+
+
+def expand_window_to_fit_text(
+    window: QWidget | None,
+    text_widget: QWidget,
+    *,
+    extra_padding: int = 16,
+    min_height: int = 480,
+    max_width_cap: int = 1360,
+) -> None:
+    """Grow host window width/height within screen bounds so result text fits with minimal scrolling."""
+    if window is None:
+        return
+    viewport = text_widget.viewport()
+    viewport_w = viewport.width()
+    viewport_h = viewport.height()
+    if viewport_w <= 0 or viewport_h <= 0:
+        return
+
+    screen_obj = window.screen() or QGuiApplication.primaryScreen()
+    if screen_obj is None:
+        return
+    screen = screen_obj.availableGeometry()
+
+    doc = text_widget.document()
+    doc.setTextWidth(float(viewport_w))
+    needed_h = math.ceil(doc.size().height()) + extra_padding
+    extra_h = needed_h - viewport_h
+
+    max_h = max(min_height, screen.height() - 24)
+    max_w = max(window.width(), min(max_width_cap, screen.width() - 32))
+
+    target_w = window.width()
+    target_h = window.height()
+
+    if target_h + extra_h > max_h and target_w < max_w:
+        width_gain = min(max_w - target_w, 360)
+        target_w += width_gain
+        doc.setTextWidth(float(viewport_w + width_gain))
+        needed_h = math.ceil(doc.size().height()) + extra_padding
+        extra_h = needed_h - viewport_h
+
+    if extra_h > 4:
+        target_h = min(max_h, target_h + extra_h)
+
+    if target_w > window.width() or target_h > window.height():
+        window.resize(target_w, target_h)
+        new_x = window.x()
+        new_y = window.y()
+        if new_x + target_w > screen.right() - 8:
+            new_x = max(screen.left() + 8, screen.right() - target_w - 8)
+        if new_y + target_h > screen.bottom() - 8:
+            new_y = max(screen.top() + 8, screen.bottom() - target_h - 8)
+        if new_x != window.x() or new_y != window.y():
+            window.move(new_x, new_y)
 
 
 class _TranslateWorker(QThread):
@@ -79,12 +138,15 @@ class TranslatorWidget(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
 
-        # Mode selector row
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(6)
+        # Mode & engine selector card
+        mode_card = QFrame()
+        mode_card.setObjectName("SectionCard")
+        mode_row = QHBoxLayout(mode_card)
+        mode_row.setContentsMargins(8, 4, 8, 4)
+        mode_row.setSpacing(5)
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
 
@@ -109,22 +171,38 @@ class TranslatorWidget(QWidget):
         self.engine_combo.addItem("🌐 Google Dịch", "google_free")
         self.engine_combo.setToolTip("Tự động dùng Gemini nếu có API Key, không thì dùng Google Dịch miễn phí")
         mode_row.addWidget(self.engine_combo)
-        layout.addLayout(mode_row)
+        layout.addWidget(mode_card)
 
-        # Source controls row
-        src_header = QHBoxLayout()
-        src_header.setSpacing(6)
+        # Resizable split between source input and translated output (50:50 by default)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(5)
+
+        self.source_panel = QWidget()
+        self.source_panel.setMinimumWidth(220)
+        source_layout = QVBoxLayout(self.source_panel)
+        source_layout.setContentsMargins(0, 0, 3, 0)
+        source_layout.setSpacing(4)
+
+        # Source title + char count row
+        src_title_row = QHBoxLayout()
+        src_title_row.setSpacing(4)
         self.source_title_label = QLabel("Văn bản gốc:")
-        self.source_title_label.setObjectName("MutedLabel")
-        src_header.addWidget(self.source_title_label)
+        self.source_title_label.setObjectName("SectionTitle")
+        src_title_row.addWidget(self.source_title_label)
+        src_title_row.addStretch(1)
 
         self.char_count_label = QLabel("0 ký tự")
-        self.char_count_label.setObjectName("MutedLabel")
-        src_header.addWidget(self.char_count_label)
-        src_header.addStretch(1)
+        self.char_count_label.setObjectName("BadgeLabel")
+        src_title_row.addWidget(self.char_count_label)
+        source_layout.addLayout(src_title_row)
+
+        # Source quick action row
+        src_header = QHBoxLayout()
+        src_header.setSpacing(4)
 
         if self._ocr_text_provider is not None:
-            self.import_ocr_btn = QPushButton("📥 Lấy từ OCR")
+            self.import_ocr_btn = QPushButton("📥 OCR")
             self.import_ocr_btn.setObjectName("ChipBtn")
             self.import_ocr_btn.setToolTip("Đưa văn bản từ tab OCR vào ô nhập để dịch")
             self.import_ocr_btn.clicked.connect(self._import_from_ocr)
@@ -136,7 +214,7 @@ class TranslatorWidget(QWidget):
         self.paste_btn.setObjectName("ChipBtn")
         self.paste_btn.clicked.connect(self._paste_source)
 
-        self.swap_btn = QPushButton("⇄ Đảo Anh ↔ Việt")
+        self.swap_btn = QPushButton("⇄ Đảo")
         self.swap_btn.setObjectName("ChipBtn")
         self.swap_btn.setToolTip("Đổi chiều Anh → Việt / Việt → Anh và đưa bản dịch lên ô nhập")
         self.swap_btn.clicked.connect(self._swap_en_vi)
@@ -148,19 +226,29 @@ class TranslatorWidget(QWidget):
         src_header.addWidget(self.paste_btn)
         src_header.addWidget(self.swap_btn)
         src_header.addWidget(self.clear_btn)
-        layout.addLayout(src_header)
+        src_header.addStretch(1)
+        source_layout.addLayout(src_header)
 
         self.source_edit = QPlainTextEdit()
-        self.source_edit.setMinimumHeight(110)
+        self.source_edit.setMinimumHeight(140)
         self.source_edit.textChanged.connect(self._update_char_count)
         self.source_edit.installEventFilter(self)
-        layout.addWidget(self.source_edit, 1)
+        source_layout.addWidget(self.source_edit, 1)
 
-        # Action / Status row
-        action_row = QHBoxLayout()
-        action_row.setSpacing(8)
-        self.status_label = QLabel("Chọn chế độ dịch, nhập văn bản rồi nhấn Dịch ngay (hoặc Ctrl+Enter)")
-        self.status_label.setObjectName("MutedLabel")
+        self.splitter.addWidget(self.source_panel)
+
+        self.target_panel = QWidget()
+        self.target_panel.setMinimumWidth(220)
+        target_layout = QVBoxLayout(self.target_panel)
+        target_layout.setContentsMargins(3, 0, 0, 0)
+        target_layout.setSpacing(4)
+
+        # Result header row
+        target_header = QHBoxLayout()
+        target_header.setSpacing(6)
+        target_title = QLabel("Bản dịch:")
+        target_title.setObjectName("SectionTitle")
+        target_header.addWidget(target_title)
 
         self.detected_lang_badge = QLabel("")
         self.detected_lang_badge.setObjectName("InfoBadge")
@@ -169,35 +257,59 @@ class TranslatorWidget(QWidget):
         self.engine_badge = QLabel("—")
         self.engine_badge.setObjectName("BadgeLabel")
 
-        self.translate_now_btn = QPushButton("🌐 Dịch ngay (Ctrl+Enter)")
-        self.translate_now_btn.setObjectName("TranslateBtn")
-        self.translate_now_btn.setMinimumHeight(36)
-        self.translate_now_btn.clicked.connect(self.translate_now)
+        self.focus_result_btn = QPushButton("⤢ Chỉ xem bản dịch")
+        self.focus_result_btn.setObjectName("ChipBtn")
+        self.focus_result_btn.setCheckable(True)
+        self.focus_result_btn.setToolTip("Ẩn văn bản gốc để mở rộng toàn bộ khung đọc kết quả dịch")
+        self.focus_result_btn.toggled.connect(self._toggle_focus_result)
 
-        action_row.addWidget(self.status_label, 1)
-        action_row.addWidget(self.detected_lang_badge)
-        action_row.addWidget(self.engine_badge)
-        action_row.addWidget(self.translate_now_btn)
-        layout.addLayout(action_row)
+        target_header.addWidget(self.detected_lang_badge)
+        target_header.addWidget(self.engine_badge)
+        target_header.addStretch(1)
+        target_header.addWidget(self.focus_result_btn)
+        target_layout.addLayout(target_header)
 
         # Output box
         self.target_edit = QPlainTextEdit()
         self.target_edit.setReadOnly(True)
-        self.target_edit.setMinimumHeight(110)
-        self.target_edit.setPlaceholderText("Kết quả dịch sẽ hiển thị tại đây...")
-        layout.addWidget(self.target_edit, 1)
+        self.target_edit.setMinimumHeight(140)
+        self.target_edit.setPlaceholderText("Kết quả dịch sẽ hiển thị đầy đủ tại đây...")
+        target_layout.addWidget(self.target_edit, 1)
 
-        # Bottom copy row
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(8)
-        bottom_row.addStretch(1)
+        self.splitter.addWidget(self.target_panel)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([480, 480])
+        layout.addWidget(self.splitter, 1)
+
+        # Footer action bar
+        footer_row = QHBoxLayout()
+        footer_row.setSpacing(6)
+        self.status_label = QLabel("Nhập văn bản rồi nhấn Dịch ngay (Ctrl+Enter)")
+        self.status_label.setObjectName("MutedLabel")
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+        self.layout_toggle_btn = QPushButton("⬍ Trên / Dưới")
+        self.layout_toggle_btn.setObjectName("ChipBtn")
+        self.layout_toggle_btn.setToolTip("Chuyển bố cục Song song (Trái/Phải) hoặc Xếp dọc (Trên/Dưới)")
+        self.layout_toggle_btn.clicked.connect(self._toggle_layout_orientation)
+
+        self.translate_now_btn = QPushButton("🌐 Dịch ngay (Ctrl+Enter)")
+        self.translate_now_btn.setObjectName("TranslateBtn")
+        self.translate_now_btn.setMinimumHeight(32)
+        self.translate_now_btn.clicked.connect(self.translate_now)
+
         self.copy_result_btn = QPushButton("📋 Copy bản dịch")
         self.copy_result_btn.setObjectName("PrimaryBtn")
-        self.copy_result_btn.setMinimumHeight(36)
+        self.copy_result_btn.setMinimumHeight(32)
         self.copy_result_btn.setEnabled(False)
         self.copy_result_btn.clicked.connect(self._copy_result)
-        bottom_row.addWidget(self.copy_result_btn)
-        layout.addLayout(bottom_row)
+
+        footer_row.addWidget(self.status_label, 1)
+        footer_row.addWidget(self.layout_toggle_btn)
+        footer_row.addWidget(self.translate_now_btn)
+        footer_row.addWidget(self.copy_result_btn)
+        layout.addLayout(footer_row)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if (
@@ -231,6 +343,13 @@ class TranslatorWidget(QWidget):
         """Populate source input text and focus it."""
         self.source_edit.setPlainText(text)
         self.source_edit.setFocus()
+
+    def clear_output(self) -> None:
+        """Clear previous translation output and status badges."""
+        self.target_edit.clear()
+        self.detected_lang_badge.hide()
+        self.engine_badge.setText("—")
+        self.copy_result_btn.setEnabled(False)
 
     def update_config(self, config: AppConfig) -> None:
         """Apply updated app configuration."""
@@ -271,6 +390,7 @@ class TranslatorWidget(QWidget):
 
     def _on_translate_done(self, result: TranslationResult) -> None:
         self.target_edit.setPlainText(result.translated_text)
+        self.target_edit.verticalScrollBar().setValue(0)
         self.copy_result_btn.setEnabled(bool(result.translated_text))
         self.engine_badge.setText(result.engine_label)
         if result.detected_language:
@@ -279,6 +399,47 @@ class TranslatorWidget(QWidget):
         else:
             self.detected_lang_badge.hide()
         self.status_label.setText(f"✓ Hoàn tất ({TRANSLATION_MODES[result.mode]['label']})")
+        QTimer.singleShot(0, self, self.fit_result_without_scroll)
+
+    def fit_result_without_scroll(self) -> None:
+        """Auto-expand the host window (within screen bounds) so translation text fits without scrolling."""
+        if not self.target_edit.toPlainText().strip():
+            return
+        expand_window_to_fit_text(
+            self.window(),
+            self.target_edit,
+            extra_padding=16,
+            min_height=480,
+            max_width_cap=1360,
+        )
+        self.target_edit.verticalScrollBar().setValue(0)
+
+    def _toggle_focus_result(self, checked: bool) -> None:
+        self.source_panel.setVisible(not checked)
+        self.layout_toggle_btn.setEnabled(not checked)
+        self.focus_result_btn.setText("📖 Hiện văn bản gốc" if checked else "⤢ Chỉ xem bản dịch")
+        QTimer.singleShot(0, self, self.fit_result_without_scroll)
+
+    def _toggle_layout_orientation(self) -> None:
+        if self.splitter.orientation() == Qt.Orientation.Horizontal:
+            self.splitter.setOrientation(Qt.Orientation.Vertical)
+            self.source_panel.layout().setContentsMargins(0, 0, 0, 3)
+            self.target_panel.layout().setContentsMargins(0, 3, 0, 0)
+            self.splitter.setStretchFactor(0, 1)
+            self.splitter.setStretchFactor(1, 1)
+            half_h = max(160, self.splitter.height() // 2)
+            self.splitter.setSizes([half_h, half_h])
+            self.layout_toggle_btn.setText("⬌ Song song")
+        else:
+            self.splitter.setOrientation(Qt.Orientation.Horizontal)
+            self.source_panel.layout().setContentsMargins(0, 0, 3, 0)
+            self.target_panel.layout().setContentsMargins(3, 0, 0, 0)
+            self.splitter.setStretchFactor(0, 1)
+            self.splitter.setStretchFactor(1, 1)
+            half_w = max(240, self.splitter.width() // 2)
+            self.splitter.setSizes([half_w, half_w])
+            self.layout_toggle_btn.setText("⬍ Trên / Dưới")
+        QTimer.singleShot(0, self, self.fit_result_without_scroll)
 
     def _on_translate_error(self, error_msg: str) -> None:
         self.detected_lang_badge.hide()
@@ -315,6 +476,8 @@ class TranslatorWidget(QWidget):
     def _swap_en_vi(self) -> None:
         next_mode = "vi_en" if self._mode == "en_vi" else "en_vi"
         self.set_mode(next_mode)
+        if self.focus_result_btn.isChecked():
+            self.focus_result_btn.setChecked(False)
         translated = self.target_edit.toPlainText().strip()
         if translated:
             self.source_edit.setPlainText(translated)
@@ -323,6 +486,8 @@ class TranslatorWidget(QWidget):
             self.source_edit.setFocus()
 
     def _clear_all(self) -> None:
+        if self.focus_result_btn.isChecked():
+            self.focus_result_btn.setChecked(False)
         self.source_edit.clear()
         self.target_edit.clear()
         self.detected_lang_badge.hide()
@@ -361,37 +526,46 @@ class TranslateWindow(QWidget):
         self._pinned = True
 
         self.setWindowTitle("Dịch văn bản — Screenshot AI")
-        self.setStyleSheet(APP_STYLESHEET)
+        self.apply_theme(self._config.ui_theme)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
-        self.resize(620, 520)
+        self.setMinimumSize(680, 480)
+        self.resize(980, 720)
 
         self._build_ui()
         self._center_on_screen()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
 
         header = QHBoxLayout()
-        title = QLabel("🌐 Dịch văn bản")
-        title.setObjectName("TitleLabel")
+        header.setSpacing(6)
 
         self.capture_btn = QPushButton("📷 Chụp màn hình")
+        self.capture_btn.setObjectName("CompactBtn")
         self.capture_btn.clicked.connect(self.capture_requested.emit)
 
-        self.pin_btn = QPushButton("📌 Ghim trên cùng")
+        self.maximize_btn = QPushButton("⤢ Phóng to")
+        self.maximize_btn.setObjectName("CompactBtn")
+        self.maximize_btn.setCheckable(True)
+        self.maximize_btn.setToolTip("Phóng to / Thu nhỏ cửa sổ để xem nhiều nội dung nhất")
+        self.maximize_btn.toggled.connect(self._toggle_maximize)
+
+        self.pin_btn = QPushButton("📌 Ghim")
+        self.pin_btn.setObjectName("CompactBtn")
         self.pin_btn.setCheckable(True)
         self.pin_btn.setChecked(True)
         self.pin_btn.clicked.connect(self._toggle_pin)
 
         self.settings_btn = QPushButton("⚙️ Cài đặt")
+        self.settings_btn.setObjectName("CompactBtn")
         self.settings_btn.clicked.connect(self.open_settings_requested.emit)
 
-        header.addWidget(title)
-        header.addStretch(1)
         header.addWidget(self.capture_btn)
+        header.addStretch(1)
+        header.addWidget(self.maximize_btn)
         header.addWidget(self.pin_btn)
         header.addWidget(self.settings_btn)
         root.addLayout(header)
@@ -399,10 +573,23 @@ class TranslateWindow(QWidget):
         self.translator = TranslatorWidget(self._config, parent=self)
         root.addWidget(self.translator, 1)
 
+    def apply_theme(self, theme_key: str) -> None:
+        """Apply ``theme_key`` to the translator window."""
+        self.setStyleSheet(build_stylesheet(theme_key))
+
     def update_config(self, config: AppConfig) -> None:
         """Apply updated configuration to the translator."""
         self._config = config
         self.translator.update_config(config)
+        self.apply_theme(config.ui_theme)
+
+    def _toggle_maximize(self, checked: bool) -> None:
+        if checked:
+            self.maximize_btn.setText("🗗 Thu nhỏ")
+            self.showMaximized()
+        else:
+            self.maximize_btn.setText("⤢ Phóng to")
+            self.showNormal()
 
     def _toggle_pin(self) -> None:
         self._pinned = self.pin_btn.isChecked()
@@ -411,8 +598,11 @@ class TranslateWindow(QWidget):
 
     def _center_on_screen(self) -> None:
         screen = QGuiApplication.primaryScreen().availableGeometry()
-        x = screen.x() + (screen.width() - self.width()) // 2
-        y = screen.y() + (screen.height() - self.height()) // 2
+        w = min(self.width(), max(480, screen.width() - 32))
+        h = min(self.height(), max(420, screen.height() - 32))
+        self.resize(w, h)
+        x = screen.x() + (screen.width() - w) // 2
+        y = screen.y() + (screen.height() - h) // 2
         self.move(x, y)
 
     def closeEvent(self, event) -> None:  # noqa: N802

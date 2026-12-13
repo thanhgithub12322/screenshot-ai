@@ -1160,6 +1160,414 @@ class TestCustomHotkeysAndTextTranslation(unittest.TestCase):
         self.assertEqual(standalone.translator.current_mode(), "en_vi")
         standalone.close()
 
+    def test_overlay_ocr_translate_buttons_emit_modes(self) -> None:
+        img = Image.new("RGB", (400, 300), (20, 30, 40))
+        snap = ScreenSnapshot(image=img, left=0, top=0, width=400, height=300)
+
+        for attr, expected_mode in (
+            ("ocr_translate_vi_en_btn", "vi_en"),
+            ("ocr_translate_auto_vi_btn", "auto_vi"),
+            ("ocr_translate_en_vi_btn", "en_vi"),
+        ):
+            overlay = SelectionOverlay(snap)
+            overlay._selection = QRect(10, 10, 100, 80)
+            calls: list[tuple[object, str]] = []
+            overlay.ocr_translate_requested.connect(lambda im, mode: calls.append((im, mode)))
+
+            getattr(overlay._toolbar, attr).click()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], expected_mode)
+            overlay.deleteLater()
+
+    def test_result_window_ocr_to_translate_vi_en_and_auto_vi_pipeline(self) -> None:
+        img = Image.new("RGB", (200, 150), (255, 255, 255))
+        win = ResultWindow(image=img, config=AppConfig())
+
+        # 1) Fresh image: click VI->EN -> runs OCR first, then populates Translator and translates
+        with (
+            patch("app.ui.result_window._OcrWorker") as mock_ocr_cls,
+            patch("app.ui.translate_window._TranslateWorker") as mock_trans_cls,
+        ):
+            mock_ocr = mock_ocr_cls.return_value
+            mock_ocr.isRunning.return_value = False
+            mock_trans = mock_trans_cls.return_value
+            mock_trans.isRunning.return_value = False
+
+            win.ocr_translate_vi_en_btn.click()
+            mock_ocr_cls.assert_called_once()
+            mock_ocr.start.assert_called_once()
+
+            # Simulate OCR completion
+            win._on_ocr_done("Xin chào buổi sáng", "Tesseract (Tiếng Việt Offline)")
+            self.assertEqual(win.ocr_text_edit.toPlainText(), "Xin chào buổi sáng")
+            self.assertIs(win.tabs.currentWidget(), win.translator_widget)
+            self.assertEqual(win.translator_widget.current_mode(), "vi_en")
+            self.assertEqual(win.translator_widget.source_edit.toPlainText(), "Xin chào buổi sáng")
+            mock_trans_cls.assert_called_once()
+            self.assertEqual(mock_trans_cls.call_args.kwargs["mode"], "vi_en")
+            mock_trans.start.assert_called_once()
+
+        # 2) Already extracted text (_ocr_dirty == False): Auto->VI reuses OCR text without re-running OCR
+        with (
+            patch("app.ui.result_window._OcrWorker") as mock_ocr_cls,
+            patch("app.ui.translate_window._TranslateWorker") as mock_trans_cls,
+        ):
+            mock_trans = mock_trans_cls.return_value
+            mock_trans.isRunning.return_value = False
+
+            win.ocr_text_edit.setPlainText("おはようございます")
+            win.ocr_translate_auto_vi_btn.click()
+            mock_ocr_cls.assert_not_called()
+            self.assertIs(win.tabs.currentWidget(), win.translator_widget)
+            self.assertEqual(win.translator_widget.current_mode(), "auto_vi")
+            self.assertEqual(win.translator_widget.source_edit.toPlainText(), "おはようございます")
+            mock_trans_cls.assert_called_once()
+            self.assertEqual(mock_trans_cls.call_args.kwargs["mode"], "auto_vi")
+            mock_trans.start.assert_called_once()
+
+        # 3) Empty OCR result stays on OCR tab and skips translation
+        with (
+            patch("app.ui.result_window._OcrWorker") as mock_ocr_cls,
+            patch("app.ui.translate_window._TranslateWorker") as mock_trans_cls,
+        ):
+            mock_ocr = mock_ocr_cls.return_value
+            mock_ocr.isRunning.return_value = False
+            win.start_ocr_and_translate("auto_vi", force_ocr=True)
+            win._on_ocr_done("", "Tesseract (Tiếng Việt Offline)")
+            self.assertEqual(win.tabs.currentIndex(), 0)
+            mock_trans_cls.assert_not_called()
+
+        win.close()
+
+    def test_translator_side_by_side_focus_result_and_auto_fit(self) -> None:
+        from PySide6.QtCore import Qt
+        from app.translate_service import TranslationResult
+        from app.ui.translate_window import TranslateWindow
+
+        win = TranslateWindow(config=AppConfig())
+        tr = win.translator
+
+        # Default side-by-side layout gives target full height
+        self.assertEqual(tr.splitter.orientation(), Qt.Orientation.Horizontal)
+        tr.layout_toggle_btn.click()
+        self.assertEqual(tr.splitter.orientation(), Qt.Orientation.Vertical)
+        tr.layout_toggle_btn.click()
+        self.assertEqual(tr.splitter.orientation(), Qt.Orientation.Horizontal)
+
+        # Toggle "Chỉ xem bản dịch" hides source panel and gives target full width
+        win.show()
+        self._app.processEvents()
+        self.assertTrue(tr.source_panel.isVisible())
+        tr.focus_result_btn.click()
+        self.assertFalse(tr.source_panel.isVisible())
+        self.assertFalse(tr.layout_toggle_btn.isEnabled())
+        tr.focus_result_btn.click()
+        self.assertTrue(tr.source_panel.isVisible())
+
+        # Long translation auto-expands window height (within screen limits) to minimize scrolling
+        initial_h = win.height()
+        long_text = "\n".join(f"Dòng kết quả dịch số {i} rất rõ ràng để đọc." for i in range(1, 35))
+        tr._on_translate_done(
+            TranslationResult(
+                translated_text=long_text,
+                mode="en_vi",
+                engine_label="Google Dịch (Miễn phí)",
+            )
+        )
+        tr.fit_result_without_scroll()
+        self._app.processEvents()
+        self.assertGreaterEqual(win.height(), initial_h)
+        self.assertEqual(tr.target_edit.verticalScrollBar().value(), 0)
+        win.close()
+
+    def test_result_window_maximizes_result_area_and_preview_toggle(self) -> None:
+        img = Image.new("RGB", (320, 200), (255, 255, 255))
+        win = ResultWindow(image=img, config=AppConfig())
+        win.resize(960, 720)
+        win.show()
+        self._app.processEvents()
+
+        # Preview card is collapsed by default so results get maximal vertical area
+        self.assertFalse(win.preview_card.isVisible())
+        self.assertIn("320×200", win.preview_toggle_btn.text())
+        self.assertGreater(win.ocr_text_edit.height() / win.height(), 0.65)
+
+        # User can expand preview card on demand and collapse it again
+        win.preview_toggle_btn.click()
+        self._app.processEvents()
+        self.assertTrue(win.preview_card.isVisible())
+        win.preview_toggle_btn.click()
+        self._app.processEvents()
+        self.assertFalse(win.preview_card.isVisible())
+
+        # Splitter keeps source and translation panels balanced 50:50 without oversized handle gap
+        win.tabs.setCurrentWidget(win.translator_widget)
+        self._app.processEvents()
+        sizes = win.translator_widget.splitter.sizes()
+        self.assertAlmostEqual(sizes[0], sizes[1], delta=12)
+        self.assertLessEqual(win.translator_widget.splitter.handle(1).width(), 10)
+
+        # Running OCR -> Translate keeps source content visible at 50:50
+        win._run_translation_from_ocr("Hello world", "en_vi")
+        self._app.processEvents()
+        self.assertFalse(win.translator_widget.focus_result_btn.isChecked())
+        self.assertTrue(win.translator_widget.source_panel.isVisible())
+        win.close()
+
+    def test_smart_translation_routing_vi_en_and_other_languages(self) -> None:
+        import json
+        from app.translate_service import looks_like_vietnamese, translate_text_smart
+
+        # Vietnamese diacritic detection does not false-positive on French/English
+        self.assertTrue(looks_like_vietnamese("Hôm nay trời đẹp quá, cấu hình hotkey"))
+        self.assertFalse(looks_like_vietnamese("Bonjour à tous, c'est très bien"))
+        self.assertFalse(looks_like_vietnamese("Hello world"))
+
+        # 1) Gemini smart translation: VI->EN, EN->VI, JA->VI
+        with patch("app.translate_service.genai.Client") as mock_client_cls:
+            mock_client = mock_client_cls.return_value
+            mock_client.models.generate_content.side_effect = [
+                MagicMock(text="[DIR: vi_en] [LANG: Tiếng Việt]\nGood morning"),
+                MagicMock(text="[DIR: en_vi] [LANG: Tiếng Anh]\nXin chào thế giới"),
+                MagicMock(text="[DIR: auto_vi] [LANG: Tiếng Nhật]\nXin chào"),
+            ]
+
+            r_vi = translate_text_smart("Chào buổi sáng", api_key="fake-key")
+            self.assertEqual(r_vi.mode, "vi_en")
+            self.assertEqual(r_vi.detected_language, "Tiếng Việt")
+            self.assertEqual(r_vi.translated_text, "Good morning")
+
+            r_en = translate_text_smart("Hello world", api_key="fake-key")
+            self.assertEqual(r_en.mode, "en_vi")
+            self.assertEqual(r_en.detected_language, "Tiếng Anh")
+            self.assertEqual(r_en.translated_text, "Xin chào thế giới")
+
+            r_ja = translate_text_smart("こんにちは", api_key="fake-key")
+            self.assertEqual(r_ja.mode, "auto_vi")
+            self.assertEqual(r_ja.detected_language, "Tiếng Nhật")
+            self.assertEqual(r_ja.translated_text, "Xin chào")
+
+        # 2) Google free smart routing without API key
+        def _fake_resp(payload_obj: object) -> MagicMock:
+            m = MagicMock()
+            m.read.return_value = json.dumps(payload_obj).encode("utf-8")
+            m.__enter__.return_value = m
+            m.__exit__.return_value = False
+            return m
+
+        # 2a) Vietnamese text with diacritics -> directly translates VI->EN
+        with patch(
+            "app.translate_service.urllib.request.urlopen",
+            return_value=_fake_resp([[["How are you?", "Bạn khỏe không?", None, None, 1]], None, "vi"]),
+        ):
+            r_g_vi = translate_text_smart("Bạn khỏe không?", api_key="")
+            self.assertEqual(r_g_vi.mode, "vi_en")
+            self.assertEqual(r_g_vi.detected_language, "Tiếng Việt")
+            self.assertEqual(r_g_vi.translated_text, "How are you?")
+
+        # 2b) English text -> detected 'en' -> mode 'en_vi', translated to Vietnamese
+        with patch(
+            "app.translate_service.urllib.request.urlopen",
+            return_value=_fake_resp([[["Xin chào", "Hello", None, None, 1]], None, "en"]),
+        ):
+            r_g_en = translate_text_smart("Hello", api_key="")
+            self.assertEqual(r_g_en.mode, "en_vi")
+            self.assertEqual(r_g_en.detected_language, "Tiếng Anh")
+            self.assertEqual(r_g_en.translated_text, "Xin chào")
+
+        # 2c) Other language (Korean) -> mode 'auto_vi', translated to Vietnamese
+        with patch(
+            "app.translate_service.urllib.request.urlopen",
+            return_value=_fake_resp([[["Cảm ơn", "감사합니다", None, None, 1]], None, "ko"]),
+        ):
+            r_g_ko = translate_text_smart("감사합니다", api_key="")
+            self.assertEqual(r_g_ko.mode, "auto_vi")
+            self.assertEqual(r_g_ko.detected_language, "Tiếng Hàn")
+            self.assertEqual(r_g_ko.translated_text, "Cảm ơn")
+
+        # 2d) Unaccented Vietnamese detected as 'vi' -> re-routes to VI->EN
+        with patch(
+            "app.translate_service.urllib.request.urlopen",
+            side_effect=[
+                _fake_resp([[["xin chao", "xin chao", None, None, 1]], None, "vi"]),
+                _fake_resp([[["hello", "xin chao", None, None, 1]], None, "vi"]),
+            ],
+        ):
+            r_g_unaccented = translate_text_smart("xin chao", api_key="")
+            self.assertEqual(r_g_unaccented.mode, "vi_en")
+            self.assertEqual(r_g_unaccented.translated_text, "hello")
+
+    def test_selection_grabber_quick_popup_and_settings_hotkey(self) -> None:
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QGuiApplication, QKeyEvent
+        from app.selection_grabber import SelectionTextGrabber
+        from app.translate_service import TranslationResult
+        from app.ui.quick_translate_popup import QuickTranslatePopup
+        from app.ui.settings_dialog import SettingsDialog
+
+        # Settings dialog has selection_translate_hotkey defaulting to Alt+W and supports editing
+        cfg = AppConfig()
+        self.assertEqual(cfg.selection_translate_hotkey, "Alt+W")
+        with patch("app.ui.settings_dialog.is_startup_enabled", return_value=False):
+            dlg = SettingsDialog(cfg)
+            self.assertEqual(dlg.selection_translate_hotkey_input.text(), "Alt+W")
+            dlg.selection_translate_hotkey_input.setText("Ctrl+Alt+W")
+            self.assertEqual(dlg.build_config().selection_translate_hotkey, "Ctrl+Alt+W")
+            dlg.deleteLater()
+
+        # SelectionTextGrabber copies highlighted text and restores original clipboard text
+        clipboard = QGuiApplication.clipboard()
+        clipboard.setText("previous clipboard")
+        grabber = SelectionTextGrabber()
+        captured: list[tuple[str, QPoint]] = []
+        grabber.captured.connect(lambda t, p: captured.append((t, p)))
+
+        seq_values = iter([10, 10, 11])
+
+        def _fake_copy() -> bool:
+            clipboard.setText("Selected phrase")
+            return True
+
+        with (
+            patch("app.selection_grabber.are_hotkey_modifiers_pressed", return_value=False),
+            patch("app.selection_grabber.get_clipboard_sequence_number", side_effect=lambda: next(seq_values, 11)),
+            patch("app.selection_grabber.send_ctrl_c", side_effect=_fake_copy),
+        ):
+            grabber.grab(QPoint(120, 140))
+            grabber._poll_clipboard()
+
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][0], "Selected phrase")
+        self.assertEqual(captured[0][1], QPoint(120, 140))
+        self.assertEqual(clipboard.text(), "previous clipboard")
+        grabber.cancel()
+
+        # QuickTranslatePopup displays immediately with 50:50 split, updates result, copies, and closes on Esc
+        popup = QuickTranslatePopup(config=AppConfig())
+        with patch("app.ui.quick_translate_popup._SmartTranslateWorker") as mock_worker_cls:
+            mock_worker = mock_worker_cls.return_value
+            mock_worker.isRunning.return_value = False
+            popup.show_for_text("Chào buổi sáng", anchor_pos=QPoint(100, 100))
+            self._app.processEvents()
+
+            self.assertTrue(popup.isVisible())
+            self.assertEqual(popup.source_edit.toPlainText(), "Chào buổi sáng")
+            mock_worker_cls.assert_called_once()
+            mock_worker.start.assert_called_once()
+
+            sizes = popup.splitter.sizes()
+            self.assertAlmostEqual(sizes[0], sizes[1], delta=12)
+
+            popup._on_translate_done(
+                popup._request_id,
+                TranslationResult(
+                    translated_text="Good morning",
+                    mode="vi_en",
+                    engine_label="Google Dịch (Miễn phí)",
+                    detected_language="Tiếng Việt",
+                ),
+            )
+            self.assertEqual(popup.target_edit.toPlainText(), "Good morning")
+            self.assertIn("Tiếng Việt", popup.direction_badge.text())
+            self.assertIn("Tiếng Anh", popup.direction_badge.text())
+
+            popup.copy_btn.click()
+            self.assertEqual(clipboard.text(), "Good morning")
+
+            esc_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+            popup.keyPressEvent(esc_ev)
+            self.assertFalse(popup.isVisible())
+
+    def test_six_ui_themes_config_settings_switcher_and_live_apply(self) -> None:
+        from app.config import DEFAULT_UI_THEME, UI_THEME_KEYS
+        from app.ui.annotations import ImageAnnotatorDialog
+        from app.ui.quick_translate_popup import QuickTranslatePopup
+        from app.ui.settings_dialog import SettingsDialog
+        from app.ui.styles import THEME_PALETTES, build_stylesheet, get_theme
+        from app.ui.translate_window import TranslateWindow
+        from app.ui.tray import TrayController
+
+        self.assertEqual(len(THEME_PALETTES), 6)
+        self.assertEqual(tuple(THEME_PALETTES.keys()), UI_THEME_KEYS)
+        self.assertEqual(get_theme("unknown_theme").key, DEFAULT_UI_THEME)
+        self.assertEqual(
+            THEME_PALETTES["lavender_blue"].swatches,
+            ("#B8A5F5", "#D6CBFF", "#B9DDF8", "#EAF5FF", "#FFFFFF"),
+        )
+        self.assertEqual(
+            THEME_PALETTES["peach_coral"].swatches,
+            ("#FFBFA3", "#FFD8C2", "#FFF0DF", "#FFF9F0", "#F27F70"),
+        )
+        self.assertEqual(
+            THEME_PALETTES["sage_beige"].swatches,
+            ("#9CAF88", "#C4D4B5", "#E5E8D8", "#F5F0E6", "#D5BFA5"),
+        )
+        self.assertEqual(
+            THEME_PALETTES["pink_lilac"].swatches,
+            ("#FFB6D5", "#F7D4E8", "#D9C4FF", "#BCA5F5", "#FFF0F7"),
+        )
+        self.assertEqual(
+            THEME_PALETTES["sky_mint"].swatches,
+            ("#8BCDF5", "#B8E5F5", "#A8E6CF", "#D8F5E9", "#F1FBFF"),
+        )
+        self.assertEqual(
+            THEME_PALETTES["dark_neon"].swatches,
+            ("#101827", "#1C2940", "#6555D9", "#A78BFA", "#55D6BE"),
+        )
+
+        # Config roundtrip & invalid theme fallback
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            save_config(AppConfig(ui_theme="dark_neon"), path)
+            self.assertEqual(load_config(path).ui_theme, "dark_neon")
+
+            path.write_text('{"ui_theme": "nonexistent"}', encoding="utf-8")
+            self.assertEqual(load_config(path).ui_theme, DEFAULT_UI_THEME)
+
+        # SettingsDialog switcher lists all 6 themes and previews live
+        with patch("app.ui.settings_dialog.is_startup_enabled", return_value=False):
+            dlg = SettingsDialog(AppConfig(ui_theme="lavender_blue"))
+            self.assertEqual(dlg.theme_combo.count(), 6)
+            for idx, key in enumerate(UI_THEME_KEYS):
+                dlg.theme_combo.setCurrentIndex(idx)
+                self._app.processEvents()
+                palette = THEME_PALETTES[key]
+                self.assertIn(palette.window_bg, dlg.styleSheet())
+                self.assertEqual(dlg._theme_desc_label.text(), palette.description)
+                self.assertEqual(dlg.build_config().ui_theme, key)
+            dlg.deleteLater()
+
+        # Live update across windows, overlay, annotator, and tray without stylesheet errors
+        img = Image.new("RGB", (200, 150), (255, 255, 255))
+        rw = ResultWindow(img, AppConfig(ui_theme="peach_coral"))
+        tw = TranslateWindow(AppConfig(ui_theme="sage_beige"))
+        qp = QuickTranslatePopup(AppConfig(ui_theme="pink_lilac"))
+        tray = TrayController("Ctrl+Shift+Q", theme_key="sky_mint")
+        snap = ScreenSnapshot(image=img, left=0, top=0, width=200, height=150)
+        ov = SelectionOverlay(snap, theme_key="dark_neon")
+        ann = ImageAnnotatorDialog(img, theme_key="dark_neon")
+
+        self.assertIn("#FFF9F0", rw.styleSheet())
+        self.assertIn("#F5F0E6", tw.styleSheet())
+        self.assertIn("#FFF0F7", qp.styleSheet())
+        self.assertIn("#101827", ann.styleSheet())
+        self.assertEqual(ov._theme.key, "dark_neon")
+
+        rw.update_config(AppConfig(ui_theme="dark_neon"))
+        tw.update_config(AppConfig(ui_theme="sky_mint"))
+        qp.update_config(AppConfig(ui_theme="lavender_blue"))
+        tray.update_theme("peach_coral")
+        self.assertIn("#101827", rw.styleSheet())
+        self.assertIn("#F1FBFF", tw.styleSheet())
+        self.assertIn("#EAF5FF", qp.styleSheet())
+        self.assertEqual(build_stylesheet("sky_mint")[:20], build_stylesheet("sky_mint")[:20])
+
+        rw.close()
+        tw.close()
+        qp.close()
+        ov.deleteLater()
+        ann.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QPushButton,
     QVBoxLayout,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.capture import ScreenSnapshot
+from app.config import DEFAULT_UI_THEME
 from app.ui.annotations import (
     Annotation,
     AnnotationStore,
@@ -33,7 +35,7 @@ from app.ui.annotations import (
     text_font_for_width,
 )
 from app.ui.color_picker import format_color_for_modifiers, sample_snapshot_pixel
-from app.ui.styles import APP_STYLESHEET
+from app.ui.styles import build_stylesheet, get_theme
 
 _HANDLE_RADIUS = 5
 _HANDLE_HIT_SIZE = 12
@@ -60,6 +62,7 @@ class _ActionToolbar(QFrame):
 
     ocr_clicked = Signal()
     translate_clicked = Signal()
+    ocr_translate_clicked = Signal(str)
     rewrite_tests_clicked = Signal()
     google_ai_clicked = Signal(str)
     ai_submitted = Signal(str)
@@ -67,15 +70,15 @@ class _ActionToolbar(QFrame):
     save_image_clicked = Signal()
     cancel_clicked = Signal()
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, *, theme_key: str = DEFAULT_UI_THEME) -> None:
         super().__init__(parent)
         self.setObjectName("ToolbarCard")
-        self.setStyleSheet(APP_STYLESHEET)
+        self.setStyleSheet(build_stylesheet(theme_key))
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
 
         btn_grid = QGridLayout()
         btn_grid.setContentsMargins(0, 0, 0, 0)
@@ -137,8 +140,57 @@ class _ActionToolbar(QFrame):
 
         root.addLayout(btn_grid)
 
+        top_divider = QFrame()
+        top_divider.setObjectName("Divider")
+        root.addWidget(top_divider)
+
+        # Compact Image -> Text -> Translate strip
+        ocr_translate_row = QHBoxLayout()
+        ocr_translate_row.setContentsMargins(0, 0, 0, 0)
+        ocr_translate_row.setSpacing(6)
+        ocr_translate_label = QLabel("Ảnh → Chữ → Dịch:")
+        ocr_translate_label.setObjectName("SectionTitle")
+        ocr_translate_row.addWidget(ocr_translate_label)
+
+        self.ocr_translate_vi_en_btn = QPushButton("🇻🇳 → 🇬🇧 Việt → Anh")
+        self.ocr_translate_vi_en_btn.setObjectName("QuickTranslateBtn")
+        self.ocr_translate_vi_en_btn.setToolTip(
+            "Trích xuất chữ trong ảnh (OCR) rồi dịch tiếng Việt sang tiếng Anh"
+        )
+        self.ocr_translate_vi_en_btn.clicked.connect(
+            lambda: self.ocr_translate_clicked.emit("vi_en")
+        )
+
+        self.ocr_translate_auto_vi_btn = QPushButton("✨ → 🇻🇳 Tự động → Việt")
+        self.ocr_translate_auto_vi_btn.setObjectName("QuickTranslateBtn")
+        self.ocr_translate_auto_vi_btn.setToolTip(
+            "Trích xuất chữ trong ảnh (OCR), tự nhận diện ngôn ngữ rồi dịch sang tiếng Việt"
+        )
+        self.ocr_translate_auto_vi_btn.clicked.connect(
+            lambda: self.ocr_translate_clicked.emit("auto_vi")
+        )
+
+        self.ocr_translate_en_vi_btn = QPushButton("🇬🇧 → 🇻🇳 Anh → Việt")
+        self.ocr_translate_en_vi_btn.setObjectName("QuickTranslateBtn")
+        self.ocr_translate_en_vi_btn.setToolTip(
+            "Trích xuất chữ trong ảnh (OCR) rồi dịch tiếng Anh sang tiếng Việt (hỗ trợ cả offline)"
+        )
+        self.ocr_translate_en_vi_btn.clicked.connect(
+            lambda: self.ocr_translate_clicked.emit("en_vi")
+        )
+
+        ocr_translate_row.addWidget(self.ocr_translate_vi_en_btn)
+        ocr_translate_row.addWidget(self.ocr_translate_auto_vi_btn)
+        ocr_translate_row.addWidget(self.ocr_translate_en_vi_btn)
+        ocr_translate_row.addStretch(1)
+        root.addLayout(ocr_translate_row)
+
+        draw_divider = QFrame()
+        draw_divider.setObjectName("Divider")
+        root.addWidget(draw_divider)
+
         # Compact drawing & annotation toolbar
-        self.draw_toolbar = DrawingToolbar(self, include_select=True)
+        self.draw_toolbar = DrawingToolbar(self, include_select=True, theme_key=theme_key)
         root.addWidget(self.draw_toolbar)
 
         # Collapsible inline AI prompt panel
@@ -209,6 +261,7 @@ class SelectionOverlay(QWidget):
 
     ocr_requested = Signal(object)            # PIL.Image
     translate_requested = Signal(object)      # PIL.Image
+    ocr_translate_requested = Signal(object, str)  # PIL.Image, translation mode
     rewrite_tests_requested = Signal(object)  # PIL.Image
     google_ai_requested = Signal(object, str) # PIL.Image, optional prompt
     ai_requested = Signal(object, str)        # PIL.Image, prompt
@@ -216,9 +269,10 @@ class SelectionOverlay(QWidget):
     save_image_requested = Signal(object)     # PIL.Image
     cancelled = Signal()
 
-    def __init__(self, snapshot: ScreenSnapshot) -> None:
+    def __init__(self, snapshot: ScreenSnapshot, *, theme_key: str = DEFAULT_UI_THEME) -> None:
         super().__init__(None)
         self._snapshot = snapshot
+        self._theme = get_theme(theme_key)
 
         virtual_geo = QGuiApplication.primaryScreen().virtualGeometry()
         for screen in QGuiApplication.screens():
@@ -252,10 +306,11 @@ class SelectionOverlay(QWidget):
         self._hover_pos: QPoint | None = None
         self._copied_color_note = ""
 
-        self._toolbar = _ActionToolbar(self)
+        self._toolbar = _ActionToolbar(self, theme_key=self._theme.key)
         self._toolbar.hide()
         self._toolbar.ocr_clicked.connect(self._on_ocr)
         self._toolbar.translate_clicked.connect(self._on_translate)
+        self._toolbar.ocr_translate_clicked.connect(self._on_ocr_translate)
         self._toolbar.rewrite_tests_clicked.connect(self._on_rewrite_tests)
         self._toolbar.google_ai_clicked.connect(self._on_google_ai)
         self._toolbar.ai_submitted.connect(self._on_ai)
@@ -331,6 +386,7 @@ class SelectionOverlay(QWidget):
                     copied_note=self._copied_color_note,
                     source_pixmap=self._raw_pixmap,
                     sample_point=coords,
+                    theme_key=self._theme.key,
                 )
         else:
             painter.fillRect(self.rect(), overlay_color)
@@ -345,21 +401,22 @@ class SelectionOverlay(QWidget):
         y = 24
         pill_rect = QRect(x, y, pill_w, pill_h)
 
-        painter.setPen(QPen(QColor("#334155"), 1))
-        painter.setBrush(QColor(15, 23, 42, 225))
+        r_bg, g_bg, b_bg, a_bg = self._theme.overlay_pill_rgba
+        painter.setPen(QPen(QColor(self._theme.overlay_pill_border), 1.5))
+        painter.setBrush(QColor(r_bg, g_bg, b_bg, a_bg))
         painter.drawRoundedRect(pill_rect, 17, 17)
-        painter.setPen(QColor("#F8FAFC"))
+        painter.setPen(QColor(self._theme.overlay_pill_text))
         painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def _paint_selection_chrome(self, painter: QPainter, sel: QRect) -> None:
-        # Crisp border
-        painter.setPen(QPen(QColor("#38BDF8"), 2))
+        # Crisp themed border
+        painter.setPen(QPen(QColor(self._theme.overlay_border), 2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(sel)
 
-        # 8 resize handles
-        painter.setPen(QPen(QColor("#0F172A"), 1.5))
-        painter.setBrush(QColor("#38BDF8"))
+        # 8 themed resize handles
+        painter.setPen(QPen(QColor(self._theme.overlay_handle_border), 1.5))
+        painter.setBrush(QColor(self._theme.overlay_handle))
         for pt in self._handle_points(sel).values():
             painter.drawEllipse(pt, _HANDLE_RADIUS, _HANDLE_RADIUS)
 
@@ -378,10 +435,11 @@ class SelectionOverlay(QWidget):
         badge_x = max(6, min(sel.left(), self.width() - badge_w - 6))
         badge_rect = QRect(badge_x, badge_y, badge_w, badge_h)
 
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(15, 23, 42, 220))
-        painter.drawRoundedRect(badge_rect, 6, 6)
-        painter.setPen(QColor("#E2E8F0"))
+        r_bg, g_bg, b_bg, a_bg = self._theme.overlay_pill_rgba
+        painter.setPen(QPen(QColor(self._theme.overlay_pill_border), 1))
+        painter.setBrush(QColor(r_bg, g_bg, b_bg, a_bg))
+        painter.drawRoundedRect(badge_rect, 8, 8)
+        painter.setPen(QColor(self._theme.overlay_pill_text))
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, dim_text)
 
     # ------------------------------------------------------------------
@@ -845,6 +903,12 @@ class SelectionOverlay(QWidget):
         cropped = self._cropped_image()
         self.hide()
         self.translate_requested.emit(cropped)
+        self.deleteLater()
+
+    def _on_ocr_translate(self, mode: str) -> None:
+        cropped = self._cropped_image()
+        self.hide()
+        self.ocr_translate_requested.emit(cropped, mode)
         self.deleteLater()
 
     def _on_rewrite_tests(self) -> None:

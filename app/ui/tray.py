@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRect, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
+from app.config import DEFAULT_UI_THEME
+from app.ui.styles import build_stylesheet, get_theme
 from app.version import APP_VERSION
 
 
-def create_app_icon() -> QIcon:
-    """Render a crisp vector icon for the system tray and app windows."""
+def create_app_icon(theme_key: str = DEFAULT_UI_THEME) -> QIcon:
+    """Render a themed gradient icon for the system tray and app windows."""
+    theme = get_theme(theme_key)
     size = 64
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -18,30 +21,34 @@ def create_app_icon() -> QIcon:
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-    # Rounded dark background badge
-    painter.setPen(QPen(QColor("#38BDF8"), 3))
-    painter.setBrush(QColor("#0F172A"))
-    painter.drawRoundedRect(QRect(4, 4, 56, 56), 14, 14)
+    # Themed gradient rounded badge
+    grad = QLinearGradient(4, 4, 60, 60)
+    grad.setColorAt(0.0, QColor(theme.icon_grad[0]))
+    grad.setColorAt(0.55, QColor(theme.icon_grad[1]))
+    grad.setColorAt(1.0, QColor(theme.icon_grad[2]))
+    painter.setPen(QPen(QColor(theme.icon_dot), 2.5))
+    painter.setBrush(grad)
+    painter.drawRoundedRect(QRect(4, 4, 56, 56), 16, 16)
 
-    # Viewfinder corners
-    pen = QPen(QColor("#38BDF8"), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    # Cute rounded viewfinder corners
+    pen = QPen(QColor(theme.icon_dot), 4.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
     painter.setPen(pen)
     # Top-left
-    painter.drawLine(16, 24, 16, 16)
-    painter.drawLine(16, 16, 24, 16)
+    painter.drawLine(17, 25, 17, 17)
+    painter.drawLine(17, 17, 25, 17)
     # Top-right
-    painter.drawLine(40, 16, 48, 16)
-    painter.drawLine(48, 16, 48, 24)
+    painter.drawLine(39, 17, 47, 17)
+    painter.drawLine(47, 17, 47, 25)
     # Bottom-left
-    painter.drawLine(16, 40, 16, 48)
-    painter.drawLine(16, 48, 24, 48)
+    painter.drawLine(17, 39, 17, 47)
+    painter.drawLine(17, 47, 25, 47)
     # Bottom-right
-    painter.drawLine(40, 48, 48, 48)
-    painter.drawLine(48, 48, 48, 40)
+    painter.drawLine(39, 47, 47, 47)
+    painter.drawLine(47, 47, 47, 39)
 
-    # AI sparkle center dot
+    # Center sparkle dot
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#A78BFA"))
+    painter.setBrush(QColor(theme.icon_dot))
     painter.drawEllipse(26, 26, 12, 12)
 
     painter.end()
@@ -62,13 +69,17 @@ class TrayController(QSystemTrayIcon):
         hotkey_label: str,
         secondary_hotkey_label: str = "Alt+Q",
         translate_hotkey_label: str = "",
+        selection_translate_hotkey_label: str = "Alt+W",
+        theme_key: str = DEFAULT_UI_THEME,
         parent=None,
     ) -> None:
-        super().__init__(create_app_icon(), parent)
+        super().__init__(create_app_icon(theme_key), parent)
         self._menu = QMenu()
+        self._menu.setStyleSheet(build_stylesheet(theme_key))
         self._capture_hotkey = hotkey_label
         self._secondary_hotkey = secondary_hotkey_label
         self._translate_hotkey = translate_hotkey_label
+        self._selection_translate_hotkey = selection_translate_hotkey_label
 
         self._capture_action = QAction("", self._menu)
         self._capture_action.triggered.connect(self.capture_requested.emit)
@@ -93,30 +104,52 @@ class TrayController(QSystemTrayIcon):
         self._menu.addAction(self._quit_action)
 
         self.setContextMenu(self._menu)
-        self.update_hotkey_labels(hotkey_label, secondary_hotkey_label, translate_hotkey_label)
+        self.update_hotkey_labels(
+            hotkey_label,
+            secondary_hotkey_label,
+            translate_hotkey_label,
+            selection_translate_hotkey_label,
+        )
         self.activated.connect(self._on_activated)
 
     def update_hotkey_label(self, hotkey_label: str) -> None:
         """Update capture menu item and tooltip when the primary capture hotkey changes."""
-        self.update_hotkey_labels(hotkey_label, self._secondary_hotkey, self._translate_hotkey)
+        self.update_hotkey_labels(
+            hotkey_label,
+            self._secondary_hotkey,
+            self._translate_hotkey,
+            self._selection_translate_hotkey,
+        )
 
     def update_hotkey_labels(
         self,
         capture_hotkey: str,
         secondary_hotkey: str = "",
         translate_hotkey: str = "",
+        selection_translate_hotkey: str = "",
     ) -> None:
         """Update menu items and tooltip when capture/translate hotkeys change."""
         self._capture_hotkey = capture_hotkey
         self._secondary_hotkey = secondary_hotkey
         self._translate_hotkey = translate_hotkey
+        self._selection_translate_hotkey = selection_translate_hotkey
         capture_combo = f"{capture_hotkey} / {secondary_hotkey}" if secondary_hotkey else capture_hotkey
         self._capture_action.setText(f"📷 Chụp màn hình ({capture_combo})")
         if translate_hotkey:
             self._translate_action.setText(f"🌐 Dịch văn bản ({translate_hotkey})")
         else:
             self._translate_action.setText("🌐 Dịch văn bản (Anh ↔ Việt / Tự động)")
-        self.setToolTip(f"Screenshot AI — Nhấn {capture_combo} để chụp màn hình")
+        if selection_translate_hotkey:
+            self.setToolTip(
+                f"Screenshot AI — {capture_combo} để chụp | {selection_translate_hotkey} để dịch chữ bôi đen"
+            )
+        else:
+            self.setToolTip(f"Screenshot AI — Nhấn {capture_combo} để chụp màn hình")
+
+    def update_theme(self, theme_key: str) -> None:
+        """Apply ``theme_key`` to the tray icon and context menu."""
+        self.setIcon(create_app_icon(theme_key))
+        self._menu.setStyleSheet(build_stylesheet(theme_key))
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (

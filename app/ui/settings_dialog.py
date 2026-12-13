@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -18,10 +19,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import AVAILABLE_MODELS, OCR_MODES, AppConfig
+from app.config import AVAILABLE_MODELS, DEFAULT_UI_THEME, OCR_MODES, AppConfig
 from app.hotkey import format_qt_modifiers, parse_hotkey, qt_key_to_hotkey_string
 from app.startup import is_startup_enabled
-from app.ui.styles import APP_STYLESHEET
+from app.ui.styles import THEME_PALETTES, build_stylesheet, get_theme
 from app.updater import normalize_github_repo
 
 
@@ -58,7 +59,7 @@ class HotkeyRecorderEdit(QLineEdit):
         self._recording = True
         super().setText("")
         self.setPlaceholderText("Đang chờ nhấn phím bất kỳ... (ESC để hủy)")
-        self.setStyleSheet("border: 1.5px solid #38BDF8; background-color: #172554;")
+        self.setStyleSheet("border: 2px solid #60A5FA; background-color: #EFF6FF;")
         self.recording_error.emit("")
         self.recording_state_changed.emit(True)
         self.setFocus()
@@ -80,7 +81,7 @@ class HotkeyRecorderEdit(QLineEdit):
             self.stop_recording(restore=True)
             self._manual_mode = True
             self.setReadOnly(False)
-            self.setStyleSheet("border: 1.5px solid #A78BFA;")
+            self.setStyleSheet("border: 2px solid #8B5CF6; background-color: #F5F3FF;")
             self.setFocus()
             self.selectAll()
         else:
@@ -179,12 +180,13 @@ class SettingsDialog(QDialog):
     def __init__(self, config: AppConfig, parent=None) -> None:
         super().__init__(parent)
         self._config = config
+        self._active_theme_key = config.ui_theme
         self.setWindowTitle("Cài đặt — Screenshot AI")
-        self.setStyleSheet(APP_STYLESHEET)
-        self.setMinimumWidth(540)
+        self.setMinimumWidth(640)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
 
         self._build_ui()
+        self.apply_theme(self._config.ui_theme)
 
     def _build_hotkey_row(
         self,
@@ -225,13 +227,32 @@ class SettingsDialog(QDialog):
 
         return row, recorder
 
+    @staticmethod
+    def _create_section_card(title_text: str) -> tuple[QFrame, QFormLayout]:
+        card = QFrame()
+        card.setObjectName("SectionCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(10)
+
+        title = QLabel(title_text)
+        title.setObjectName("SectionTitle")
+        card_layout.addWidget(title)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        card_layout.addLayout(form)
+        return card, form
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        form = QFormLayout()
-        form.setSpacing(10)
+        # Card 1: Global Hotkeys
+        hotkey_card, hotkey_form = self._create_section_card("⌨️ Phím tắt toàn cục")
 
         self._hotkey_feedback_label = QLabel(
             "Nhấn vào ô phím tắt (hoặc '⌨ Ghi phím') rồi bấm tổ hợp phím bất kỳ bạn muốn "
@@ -240,32 +261,39 @@ class SettingsDialog(QDialog):
         self._hotkey_feedback_label.setObjectName("MutedLabel")
         self._hotkey_feedback_label.setWordWrap(True)
 
-        # Hotkey 1
         hotkey_row, self.hotkey_input = self._build_hotkey_row(
             self._config.hotkey,
             "Nhấn để chọn phím tắt chụp ảnh 1...",
             allow_clear=False,
         )
-        form.addRow("Phím tắt chụp ảnh 1:", hotkey_row)
+        hotkey_form.addRow("Chụp ảnh 1:", hotkey_row)
 
-        # Hotkey 2
         sec_hotkey_row, self.secondary_hotkey_input = self._build_hotkey_row(
             self._config.secondary_hotkey,
             "Nhấn để chọn phím tắt chụp ảnh 2 (tùy chọn)...",
             allow_clear=True,
         )
-        form.addRow("Phím tắt chụp ảnh 2:", sec_hotkey_row)
+        hotkey_form.addRow("Chụp ảnh 2:", sec_hotkey_row)
 
-        # Hotkey for Text Translator
         trans_hotkey_row, self.translate_hotkey_input = self._build_hotkey_row(
             self._config.translate_hotkey,
             "Nhấn để chọn phím tắt mở Dịch văn bản (tùy chọn)...",
             allow_clear=True,
         )
-        form.addRow("Phím tắt Dịch văn bản:", trans_hotkey_row)
-        form.addRow("", self._hotkey_feedback_label)
+        hotkey_form.addRow("Dịch văn bản:", trans_hotkey_row)
 
-        # Gemini API Key
+        sel_trans_hotkey_row, self.selection_translate_hotkey_input = self._build_hotkey_row(
+            self._config.selection_translate_hotkey,
+            "Nhấn để chọn phím tắt dịch chữ bôi đen (vd: Alt+W)...",
+            allow_clear=True,
+        )
+        hotkey_form.addRow("Dịch chữ bôi đen:", sel_trans_hotkey_row)
+        hotkey_form.addRow("", self._hotkey_feedback_label)
+        root.addWidget(hotkey_card)
+
+        # Card 2: AI & OCR
+        ai_card, ai_form = self._create_section_card("🤖 Gemini AI & Nhận diện chữ (OCR)")
+
         key_row = QHBoxLayout()
         self.api_key_input = QLineEdit(self._config.gemini_api_key)
         self.api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
@@ -278,71 +306,126 @@ class SettingsDialog(QDialog):
 
         key_row.addWidget(self.api_key_input, 1)
         key_row.addWidget(self.toggle_key_btn)
-        form.addRow("Gemini API Key:", key_row)
+        ai_form.addRow("Gemini API Key:", key_row)
 
         hint = QLabel(
-            '<a href="https://aistudio.google.com/apikey" style="color:#38BDF8;">'
+            f'<a href="https://aistudio.google.com/apikey" style="color:{get_theme(self._config.ui_theme).link_color};">'
             "Lấy Gemini API Key tại Google AI Studio</a>"
         )
+        self._api_hint_label = hint
         hint.setOpenExternalLinks(True)
         hint.setObjectName("MutedLabel")
-        form.addRow("", hint)
+        ai_form.addRow("", hint)
 
-        # Model
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
         self.model_combo.addItems(AVAILABLE_MODELS)
         self.model_combo.setCurrentText(self._config.gemini_model)
-        form.addRow("Gemini Model:", self.model_combo)
+        ai_form.addRow("Gemini Model:", self.model_combo)
 
-        # OCR Mode
         self.ocr_combo = QComboBox()
         for key, desc in OCR_MODES.items():
             self.ocr_combo.addItem(desc, key)
         idx = self.ocr_combo.findData(self._config.ocr_mode)
         if idx >= 0:
             self.ocr_combo.setCurrentIndex(idx)
-        form.addRow("Chế độ Image to Text:", self.ocr_combo)
+        ai_form.addRow("Chế độ Image to Text:", self.ocr_combo)
 
-        # Response Language
         self.lang_combo = QComboBox()
         self.lang_combo.setEditable(True)
         self.lang_combo.addItems(["Tiếng Việt", "English", "Ngôn ngữ giống câu hỏi"])
         self.lang_combo.setCurrentText(self._config.response_language)
-        form.addRow("Ngôn ngữ Gemini:", self.lang_combo)
+        ai_form.addRow("Ngôn ngữ Gemini:", self.lang_combo)
+        root.addWidget(ai_card)
 
-        # Windows Startup
+        # Card 3: Theme & Appearance
+        theme_card, theme_form = self._create_section_card("🎨 Giao diện & Bảng màu")
+
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(10)
+        self.theme_combo = QComboBox()
+        for key, palette in THEME_PALETTES.items():
+            self.theme_combo.addItem(palette.name, key)
+        t_idx = self.theme_combo.findData(self._config.ui_theme)
+        if t_idx >= 0:
+            self.theme_combo.setCurrentIndex(t_idx)
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
+        theme_row.addWidget(self.theme_combo, 1)
+
+        swatch_row = QHBoxLayout()
+        swatch_row.setSpacing(5)
+        self._theme_swatches: list[QLabel] = []
+        for _ in range(5):
+            dot = QLabel()
+            dot.setFixedSize(20, 20)
+            self._theme_swatches.append(dot)
+            swatch_row.addWidget(dot)
+        theme_row.addLayout(swatch_row)
+        theme_form.addRow("Bảng màu:", theme_row)
+
+        self._theme_desc_label = QLabel()
+        self._theme_desc_label.setObjectName("MutedLabel")
+        self._theme_desc_label.setWordWrap(True)
+        theme_form.addRow("", self._theme_desc_label)
+        root.addWidget(theme_card)
+
+        # Card 4: System & Updates
+        sys_card, sys_form = self._create_section_card("⚙️ Hệ thống & Cập nhật")
+
         self.startup_checkbox = QCheckBox("Tự động mở cùng Windows (chạy ngầm ở khay hệ thống)")
         self.startup_checkbox.setChecked(is_startup_enabled())
-        form.addRow("Khởi động:", self.startup_checkbox)
+        sys_form.addRow("Khởi động:", self.startup_checkbox)
 
-        # GitHub Auto-Update
         self.github_repo_input = QLineEdit(self._config.effective_github_repo())
         self.github_repo_input.setPlaceholderText("vd: ten-tai-khoan/screenshot-ai (hoặc link GitHub)")
-        form.addRow("GitHub Repo cập nhật:", self.github_repo_input)
+        sys_form.addRow("GitHub Repo cập nhật:", self.github_repo_input)
 
         self.auto_update_checkbox = QCheckBox("Tự động kiểm tra bản mới trên GitHub khi mở app")
         self.auto_update_checkbox.setChecked(self._config.auto_check_updates)
-        form.addRow("Cập nhật:", self.auto_update_checkbox)
-
-        root.addLayout(form)
+        sys_form.addRow("Cập nhật:", self.auto_update_checkbox)
+        root.addWidget(sys_card)
 
         # Buttons
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         btn_row.addStretch(1)
         cancel_btn = QPushButton("Hủy")
+        cancel_btn.setMinimumHeight(36)
         cancel_btn.clicked.connect(self.reject)
         save_btn = QPushButton("💾 Lưu cài đặt")
         save_btn.setObjectName("PrimaryBtn")
+        save_btn.setMinimumHeight(36)
         save_btn.clicked.connect(self._on_save)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(save_btn)
         root.addLayout(btn_row)
 
+    def apply_theme(self, theme_key: str) -> None:
+        """Apply ``theme_key`` live to the settings dialog and update swatch previews."""
+        theme = get_theme(theme_key)
+        self._active_theme_key = theme.key
+        self.setStyleSheet(build_stylesheet(theme.key))
+        dot_border = "#475569" if theme.is_dark else "#CBD5E1"
+        for dot, hex_code in zip(self._theme_swatches, theme.swatches):
+            dot.setStyleSheet(
+                f"background-color: {hex_code}; border: 1.5px solid {dot_border}; border-radius: 10px;"
+            )
+            dot.setToolTip(hex_code)
+        self._theme_desc_label.setText(theme.description)
+        self._api_hint_label.setText(
+            f'<a href="https://aistudio.google.com/apikey" style="color:{theme.link_color};">'
+            "Lấy Gemini API Key tại Google AI Studio</a>"
+        )
+
+    def _on_theme_changed(self) -> None:
+        key = self.theme_combo.currentData() or DEFAULT_UI_THEME
+        self.apply_theme(str(key))
+
     def _on_hotkey_record_error(self, message: str) -> None:
+        theme = get_theme(self._active_theme_key)
         if message:
             self._hotkey_feedback_label.setText(f"⚠️ {message}")
-            self._hotkey_feedback_label.setStyleSheet("color: #FCA5A5;")
+            self._hotkey_feedback_label.setStyleSheet(f"color: {theme.error_text};")
         else:
             self._hotkey_feedback_label.setText(
                 "Nhấn vào ô phím tắt (hoặc '⌨ Ghi phím') rồi bấm tổ hợp phím bất kỳ bạn muốn "
@@ -360,6 +443,7 @@ class SettingsDialog(QDialog):
         hotkey = self.hotkey_input.text().strip()
         secondary_hotkey = self.secondary_hotkey_input.text().strip()
         translate_hotkey = self.translate_hotkey_input.text().strip()
+        selection_translate_hotkey = self.selection_translate_hotkey_input.text().strip()
 
         try:
             parsed_capture = parse_hotkey(hotkey)
@@ -382,6 +466,7 @@ class SettingsDialog(QDialog):
                 )
                 return
 
+        parsed_trans: tuple[int, int] | None = None
         if translate_hotkey:
             try:
                 parsed_trans = parse_hotkey(translate_hotkey)
@@ -393,6 +478,24 @@ class SettingsDialog(QDialog):
                     self,
                     "Trùng phím tắt",
                     "Phím tắt Dịch văn bản không được trùng với phím tắt chụp ảnh.",
+                )
+                return
+
+        if selection_translate_hotkey:
+            try:
+                parsed_sel = parse_hotkey(selection_translate_hotkey)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Phím tắt Dịch chữ bôi đen không hợp lệ", str(exc))
+                return
+            if (
+                parsed_sel == parsed_capture
+                or (parsed_sec is not None and parsed_sel == parsed_sec)
+                or (parsed_trans is not None and parsed_sel == parsed_trans)
+            ):
+                QMessageBox.warning(
+                    self,
+                    "Trùng phím tắt",
+                    "Phím tắt Dịch chữ bôi đen không được trùng với các phím tắt khác.",
                 )
                 return
 
@@ -424,11 +527,13 @@ class SettingsDialog(QDialog):
             hotkey=self.hotkey_input.text().strip(),
             secondary_hotkey=self.secondary_hotkey_input.text().strip(),
             translate_hotkey=self.translate_hotkey_input.text().strip(),
+            selection_translate_hotkey=self.selection_translate_hotkey_input.text().strip(),
             gemini_api_key=self.api_key_input.text().strip(),
             gemini_model=self.model_combo.currentText().strip(),
             ocr_mode=self.ocr_combo.currentData(),
             ai_mode=self._config.ai_mode,
             response_language=self.lang_combo.currentText().strip() or "Tiếng Việt",
+            ui_theme=str(self.theme_combo.currentData() or DEFAULT_UI_THEME),
             github_repo=normalized_repo,
             auto_check_updates=self.auto_update_checkbox.isChecked(),
         )

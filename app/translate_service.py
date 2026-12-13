@@ -97,6 +97,20 @@ _LANG_CODE_NAMES: dict[str, str] = {
 _GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 _MAX_CHUNK_CHARS = 3500
 _LANG_HEADER_RE = re.compile(r"^\s*\[LANG:\s*([^\]]+)\]\s*\n?", re.IGNORECASE)
+_SMART_HEADER_RE = re.compile(
+    r"^\s*(?:\[DIR:\s*(vi_en|en_vi|auto_vi)\]\s*)?(?:\[LANG:\s*([^\]]+)\]\s*)?\n?",
+    re.IGNORECASE,
+)
+_VIETNAMESE_UNIQUE_CHARS = frozenset(
+    "đĐăĂơƠưƯ"
+    "ảẢằẰắẮẳẲẵẴặẶ"
+    "ầẦấẤẩẨẫẪậẬ"
+    "ẻẺẽẼẹẸềỀếẾểỂễỄệỆ"
+    "ỉỈĩĨịỊ"
+    "ỏỎồỒốỐổỔỗỖộỘờỜớỚởỞỡỠợỢ"
+    "ủỦũŨụỤừỪứỨửỬữỮựỰ"
+    "ỳỲỷỶỹỸỵỴ"
+)
 
 
 @dataclass(frozen=True)
@@ -107,6 +121,11 @@ class TranslationResult:
     mode: str
     engine_label: str
     detected_language: str = ""
+
+
+def looks_like_vietnamese(text: str) -> bool:
+    """Return True when ``text`` contains uniquely Vietnamese diacritics/letters."""
+    return any(ch in _VIETNAMESE_UNIQUE_CHARS for ch in text)
 
 
 def format_language_name(code: str) -> str:
@@ -306,3 +325,114 @@ def translate_text(
     if resolved_engine == "gemini":
         return translate_with_gemini(clean_text, mode=mode, api_key=api_key, model=model)
     return translate_with_google_free(clean_text, mode=mode)
+
+
+def translate_smart_with_gemini(
+    text: str,
+    api_key: str,
+    model: str = DEFAULT_GEMINI_MODEL,
+) -> TranslationResult:
+    """Detect language and translate VI->EN, EN->VI, or Other->VI in a single Gemini call."""
+    clean_key = api_key.strip()
+    if not clean_key:
+        raise ValueError("Chưa cấu hình Gemini API Key. Hãy mở Cài đặt (⚙️) hoặc chọn Google Dịch miễn phí.")
+
+    system_instruction = (
+        "You are an expert multilingual translator. Detect the primary language of the input text and translate "
+        "strictly according to these rules:\n"
+        "1. If the input is Vietnamese (even if it contains English technical terms/loanwords), translate it into "
+        "natural, idiomatic English. Use dir `vi_en` and lang `Tiếng Việt`.\n"
+        "2. If the input is English, translate it into natural, fluent Vietnamese. Use dir `en_vi` and lang `Tiếng Anh`.\n"
+        "3. If the input is any other language (neither Vietnamese nor English), translate it into natural, fluent "
+        "Vietnamese. Use dir `auto_vi` and lang `<source language name in Vietnamese>`.\n\n"
+        "Format your response STRICTLY as:\n"
+        "[DIR: <vi_en|en_vi|auto_vi>] [LANG: <language name in Vietnamese>]\n"
+        "<translated text only, preserving line breaks, lists, formatting, and technical terms, with no preamble>"
+    )
+    client = genai.Client(api_key=clean_key)
+    response, used_model = generate_with_fallback(
+        client=client,
+        model=model,
+        contents=[types.Part.from_text(text=f"Detect language and translate:\n\n{text}")],
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.2,
+        ),
+    )
+    raw_output = (response.text or "").strip()
+    resolved_mode = "vi_en" if looks_like_vietnamese(text) else "auto_vi"
+    detected_language = ""
+
+    if raw_output:
+        match = _SMART_HEADER_RE.match(raw_output)
+        if match and (match.group(1) or match.group(2)):
+            if match.group(1):
+                resolved_mode = match.group(1).lower()
+            if match.group(2):
+                detected_language = match.group(2).strip()
+            raw_output = raw_output[match.end() :].strip()
+
+    if not detected_language:
+        if resolved_mode == "vi_en":
+            detected_language = "Tiếng Việt"
+        elif resolved_mode == "en_vi":
+            detected_language = "Tiếng Anh"
+    elif resolved_mode not in ("vi_en", "en_vi", "auto_vi"):
+        resolved_mode = "vi_en" if detected_language.lower() == "tiếng việt" else "auto_vi"
+
+    return TranslationResult(
+        translated_text=raw_output or "(Gemini không trả về bản dịch nào.)",
+        mode=resolved_mode,
+        engine_label=f"Gemini ({used_model})",
+        detected_language=detected_language,
+    )
+
+
+def translate_text_smart(
+    text: str,
+    *,
+    api_key: str = "",
+    model: str = DEFAULT_GEMINI_MODEL,
+    engine: str = "auto",
+) -> TranslationResult:
+    """Smart translation: Vietnamese->English, English->Vietnamese, Other->Vietnamese."""
+    clean_text = text.strip()
+    if not clean_text:
+        raise ValueError("Vui lòng nhập hoặc bôi đen văn bản cần dịch.")
+
+    if engine not in TRANSLATE_ENGINES:
+        raise ValueError(f"Engine dịch không hợp lệ: {engine}")
+
+    resolved_engine = engine
+    if resolved_engine == "auto":
+        resolved_engine = "gemini" if api_key.strip() else "google_free"
+
+    if resolved_engine == "gemini":
+        return translate_smart_with_gemini(clean_text, api_key=api_key, model=model)
+
+    if looks_like_vietnamese(clean_text):
+        res_vi = translate_with_google_free(clean_text, mode="vi_en")
+        return TranslationResult(
+            translated_text=res_vi.translated_text,
+            mode="vi_en",
+            engine_label=res_vi.engine_label,
+            detected_language="Tiếng Việt",
+        )
+
+    res_auto = translate_with_google_free(clean_text, mode="auto_vi")
+    if res_auto.detected_language == "Tiếng Việt":
+        res_vi = translate_with_google_free(clean_text, mode="vi_en")
+        return TranslationResult(
+            translated_text=res_vi.translated_text,
+            mode="vi_en",
+            engine_label=res_vi.engine_label,
+            detected_language="Tiếng Việt",
+        )
+    if res_auto.detected_language == "Tiếng Anh":
+        return TranslationResult(
+            translated_text=res_auto.translated_text,
+            mode="en_vi",
+            engine_label=res_auto.engine_label,
+            detected_language="Tiếng Anh",
+        )
+    return res_auto
