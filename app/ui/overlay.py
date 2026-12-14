@@ -6,7 +6,7 @@ from enum import Enum, auto
 import math
 
 from PIL import Image
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -143,6 +143,14 @@ class _ActionToolbar(QFrame):
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
+
+        self._drag_offset: QPoint | None = None
+        self._drag_handle = QLabel("⠿  Kéo để dời thanh công cụ")
+        self._drag_handle.setObjectName("MutedLabel")
+        self._drag_handle.setCursor(Qt.CursorShape.SizeAllCursor)
+        self._drag_handle.setToolTip("Giữ chuột trái và kéo để chuyển thanh công cụ đến vị trí khác")
+        self._drag_handle.installEventFilter(self)
+        root.addWidget(self._drag_handle)
 
         btn_grid = QGridLayout()
         btn_grid.setContentsMargins(0, 0, 0, 0)
@@ -323,6 +331,25 @@ class _ActionToolbar(QFrame):
         self.ai_panel.hide()
         root.addWidget(self.ai_panel)
         self.adjustSize()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        """Allow users to drag the toolbar from its dedicated handle."""
+        if watched is self._drag_handle:
+            if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._drag_offset = event.globalPosition().toPoint() - self.mapToGlobal(QPoint(0, 0))
+                return True
+            if event.type() == QEvent.Type.MouseMove and self._drag_offset is not None:
+                parent = self.parentWidget()
+                if parent is not None:
+                    desired = parent.mapFromGlobal(event.globalPosition().toPoint() - self._drag_offset)
+                    x = max(0, min(desired.x(), parent.width() - self.width()))
+                    y = max(0, min(desired.y(), parent.height() - self.height()))
+                    self.move(x, y)
+                return True
+            if event.type() == QEvent.Type.MouseButtonRelease and self._drag_offset is not None:
+                self._drag_offset = None
+                return True
+        return super().eventFilter(watched, event)
 
     def reset(self) -> None:
         """Collapse the inline AI bar, clear prompt text, and reset drawing tools."""
@@ -1133,26 +1160,40 @@ class SelectionOverlay(QWidget):
         return r.normalized()
 
     def reposition_toolbar(self) -> None:
-        """Position the floating toolbar cleanly below or above the selection."""
+        """Place the toolbar beside the selection while avoiding its image area."""
         if not self._has_valid_selection():
             return
         self._toolbar.adjustSize()
         tb_w = self._toolbar.width()
         tb_h = self._toolbar.height()
         margin = 10
+        sel = self._selection
+        centered_x = sel.center().x() - tb_w // 2
+        centered_y = sel.center().y() - tb_h // 2
+        candidates = (
+            QRect(centered_x, sel.bottom() + margin, tb_w, tb_h),  # below
+            QRect(centered_x, sel.top() - tb_h - margin, tb_w, tb_h),  # above
+            QRect(sel.right() + margin, centered_y, tb_w, tb_h),  # right
+            QRect(sel.left() - tb_w - margin, centered_y, tb_w, tb_h),  # left
+        )
+        bounds = QRect(margin, margin, max(0, self.width() - 2 * margin), max(0, self.height() - 2 * margin))
 
-        x = max(margin, min(self._selection.right() - tb_w, self.width() - tb_w - margin))
-        y_below = self._selection.bottom() + margin
-        y_above = self._selection.top() - tb_h - margin
+        for candidate in candidates:
+            if bounds.contains(candidate) and not candidate.adjusted(-margin, -margin, margin, margin).intersects(sel):
+                self._toolbar.move(candidate.topLeft())
+                return
 
-        if y_below + tb_h <= self.height() - margin:
-            y = y_below
-        elif y_above >= margin:
-            y = y_above
-        else:
-            y = max(margin, self.height() - tb_h - margin)
-
-        self._toolbar.move(x, y)
+        # If the selection and toolbar nearly fill the screen, use the in-bounds
+        # position with the least overlap instead of always covering its bottom.
+        clamped = []
+        for candidate in candidates:
+            x = max(margin, min(candidate.x(), self.width() - tb_w - margin))
+            y = max(margin, min(candidate.y(), self.height() - tb_h - margin))
+            rect = QRect(x, y, tb_w, tb_h)
+            overlap = rect.adjusted(-margin, -margin, margin, margin).intersected(sel)
+            clamped.append((max(0, overlap.width()) * max(0, overlap.height()), rect))
+        _area, best = min(clamped, key=lambda item: item[0])
+        self._toolbar.move(best.topLeft())
 
     # ------------------------------------------------------------------
     # Actions
