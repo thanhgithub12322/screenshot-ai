@@ -137,43 +137,52 @@ class _ActionToolbar(QFrame):
     def __init__(self, parent: QWidget, *, theme_key: str = DEFAULT_UI_THEME) -> None:
         super().__init__(parent)
         self.setObjectName("ToolbarCard")
-        self.setStyleSheet(build_stylesheet(theme_key))
+        self.setStyleSheet(
+            build_stylesheet(theme_key)
+            + """
+QFrame#ToolbarCard QPushButton { padding: 4px 8px; font-size: 11px; border-radius: 8px; }
+QFrame#ToolbarCard QPushButton#DrawToolBtn { padding: 2px; font-size: 12px; }
+QFrame#ToolbarCard QPushButton#DrawSizeBtn { padding: 2px 4px; font-size: 10px; }
+QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
+"""
+        )
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(8)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(5)
 
         self._drag_offset: QPoint | None = None
-        self._drag_handle = QLabel("⠿  Kéo để dời thanh công cụ")
+        self._drag_handle = QLabel("⠿")
         self._drag_handle.setObjectName("MutedLabel")
         self._drag_handle.setCursor(Qt.CursorShape.SizeAllCursor)
+        self._drag_handle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._drag_handle.setFixedSize(24, 24)
         self._drag_handle.setToolTip("Giữ chuột trái và kéo để chuyển thanh công cụ đến vị trí khác")
         self._drag_handle.installEventFilter(self)
-        root.addWidget(self._drag_handle)
 
         btn_grid = QGridLayout()
         btn_grid.setContentsMargins(0, 0, 0, 0)
-        btn_grid.setSpacing(6)
+        btn_grid.setSpacing(4)
 
-        self.ocr_btn = QPushButton("📝 Image to Text")
+        self.ocr_btn = QPushButton("📝 OCR")
         self.ocr_btn.setObjectName("PrimaryBtn")
         self.ocr_btn.setToolTip("Trích xuất văn bản từ vùng ảnh đã chọn (OCR)")
         self.ocr_btn.clicked.connect(self.ocr_clicked.emit)
 
-        self.translate_btn = QPushButton("🔤 Dịch Anh → Việt")
+        self.translate_btn = QPushButton("🔤 Dịch EN → VI")
         self.translate_btn.setObjectName("TranslateBtn")
         self.translate_btn.setToolTip("Dịch nhanh nội dung tiếng Anh trong ảnh sang tiếng Việt (Gemini)")
         self.translate_btn.clicked.connect(self.translate_clicked.emit)
 
-        self.rewrite_tests_btn = QPushButton("⚡ Viết lại Test")
+        self.rewrite_tests_btn = QPushButton("⚡ Viết Test")
         self.rewrite_tests_btn.setObjectName("RewriteBtn")
         self.rewrite_tests_btn.setToolTip(
             "Dùng Gemini API viết lại danh sách test nhanh (cpl 5, fpl 5, ...) và tự copy"
         )
         self.rewrite_tests_btn.clicked.connect(self.rewrite_tests_clicked.emit)
 
-        self.ai_toggle_btn = QPushButton("✨ Hỏi Gemini")
+        self.ai_toggle_btn = QPushButton("✨ Gemini")
         self.ai_toggle_btn.setObjectName("AiBtn")
         self.ai_toggle_btn.setToolTip("Hỏi trực tiếp Gemini ngay trên app về vùng ảnh đã chọn")
         self.ai_toggle_btn.clicked.connect(self._toggle_ai_bar)
@@ -185,7 +194,7 @@ class _ActionToolbar(QFrame):
             lambda: self.google_ai_clicked.emit(self.prompt_input.text().strip())
         )
 
-        self.copy_img_btn = QPushButton("📋 Copy Ảnh")
+        self.copy_img_btn = QPushButton("📋 Copy")
         self.copy_img_btn.setToolTip("Sao chép vùng ảnh đã chọn (kèm nét vẽ) vào Clipboard (Ctrl+C)")
         self.copy_img_btn.clicked.connect(self.copy_image_clicked.emit)
 
@@ -212,9 +221,27 @@ class _ActionToolbar(QFrame):
 
         root.addLayout(btn_grid)
 
+        controls_row = QHBoxLayout()
+        controls_row.setContentsMargins(0, 0, 0, 0)
+        controls_row.setSpacing(4)
+        self.more_toggle_btn = QPushButton("＋ Thêm công cụ")
+        self.more_toggle_btn.setObjectName("ChipBtn")
+        self.more_toggle_btn.setCheckable(True)
+        self.more_toggle_btn.setToolTip("Mở hoặc thu gọn các công cụ dịch, chọn chữ và vẽ")
+        self.more_toggle_btn.toggled.connect(self._toggle_more_actions)
+        controls_row.addWidget(self.more_toggle_btn)
+        controls_row.addStretch(1)
+        controls_row.addWidget(self._drag_handle)
+        root.addLayout(controls_row)
+
+        self.more_actions_panel = QWidget()
+        more_layout = QVBoxLayout(self.more_actions_panel)
+        more_layout.setContentsMargins(0, 2, 0, 0)
+        more_layout.setSpacing(4)
+
         top_divider = QFrame()
         top_divider.setObjectName("Divider")
-        root.addWidget(top_divider)
+        more_layout.addWidget(top_divider)
 
         # Compact Image -> Text -> Translate strip
         ocr_translate_row = QHBoxLayout()
@@ -255,7 +282,7 @@ class _ActionToolbar(QFrame):
         ocr_translate_row.addWidget(self.ocr_translate_auto_vi_btn)
         ocr_translate_row.addWidget(self.ocr_translate_en_vi_btn)
         ocr_translate_row.addStretch(1)
-        root.addLayout(ocr_translate_row)
+        more_layout.addLayout(ocr_translate_row)
 
         inline_row = QHBoxLayout()
         inline_row.setContentsMargins(0, 0, 0, 0)
@@ -282,15 +309,17 @@ class _ActionToolbar(QFrame):
         inline_row.addWidget(self.inline_text_toggle_btn)
         inline_row.addWidget(self.copy_all_inline_btn)
         inline_row.addWidget(self.inline_status_label, 1)
-        root.addLayout(inline_row)
+        more_layout.addLayout(inline_row)
 
         draw_divider = QFrame()
         draw_divider.setObjectName("Divider")
-        root.addWidget(draw_divider)
+        more_layout.addWidget(draw_divider)
 
         # Compact drawing & annotation toolbar
         self.draw_toolbar = DrawingToolbar(self, include_select=True, theme_key=theme_key)
-        root.addWidget(self.draw_toolbar)
+        more_layout.addWidget(self.draw_toolbar)
+        self.more_actions_panel.hide()
+        root.addWidget(self.more_actions_panel)
 
         # Collapsible inline AI prompt panel
         self.ai_panel = QWidget()
@@ -355,6 +384,7 @@ class _ActionToolbar(QFrame):
         """Collapse the inline AI bar, clear prompt text, and reset drawing tools."""
         self.prompt_input.clear()
         self.ai_panel.hide()
+        self.more_toggle_btn.setChecked(False)
         self.draw_toolbar.reset()
         self.inline_text_toggle_btn.blockSignals(True)
         self.inline_text_toggle_btn.setChecked(False)
@@ -385,6 +415,17 @@ class _ActionToolbar(QFrame):
         visible = not self.ai_panel.isVisible()
         self.ai_panel.setVisible(visible)
         self.adjustSize()
+        overlay = self.parentWidget()
+        if overlay is not None:
+            overlay.reposition_toolbar()
+
+    def _toggle_more_actions(self, expanded: bool) -> None:
+        self.more_actions_panel.setVisible(expanded)
+        self.more_toggle_btn.setText("− Thu gọn" if expanded else "＋ Thêm công cụ")
+        self.adjustSize()
+        overlay = self.parentWidget()
+        if overlay is not None:
+            overlay.reposition_toolbar()
         if isinstance(self.parentWidget(), SelectionOverlay):
             self.parentWidget().reposition_toolbar()
         if visible:
