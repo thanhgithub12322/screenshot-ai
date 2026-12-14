@@ -60,6 +60,7 @@ class TrayController(QSystemTrayIcon):
 
     capture_requested = Signal()
     translate_requested = Signal()
+    magnifier_toggle_requested = Signal()
     settings_requested = Signal()
     check_update_requested = Signal()
     quit_requested = Signal()
@@ -70,6 +71,7 @@ class TrayController(QSystemTrayIcon):
         secondary_hotkey_label: str = "Alt+Q",
         translate_hotkey_label: str = "",
         selection_translate_hotkey_label: str = "Alt+W",
+        magnifier_hotkey_label: str = "Ctrl+Alt+Scroll",
         theme_key: str = DEFAULT_UI_THEME,
         parent=None,
     ) -> None:
@@ -80,12 +82,17 @@ class TrayController(QSystemTrayIcon):
         self._secondary_hotkey = secondary_hotkey_label
         self._translate_hotkey = translate_hotkey_label
         self._selection_translate_hotkey = selection_translate_hotkey_label
+        self._magnifier_hotkey = magnifier_hotkey_label
+        self._magnifier_active = False
 
         self._capture_action = QAction("", self._menu)
         self._capture_action.triggered.connect(self.capture_requested.emit)
 
         self._translate_action = QAction("", self._menu)
         self._translate_action.triggered.connect(self.translate_requested.emit)
+
+        self._magnifier_action = QAction("", self._menu)
+        self._magnifier_action.triggered.connect(self.magnifier_toggle_requested.emit)
 
         self._settings_action = QAction("⚙️ Cài đặt (API Key, Phím tắt...)", self._menu)
         self._settings_action.triggered.connect(self.settings_requested.emit)
@@ -98,6 +105,7 @@ class TrayController(QSystemTrayIcon):
 
         self._menu.addAction(self._capture_action)
         self._menu.addAction(self._translate_action)
+        self._menu.addAction(self._magnifier_action)
         self._menu.addAction(self._settings_action)
         self._menu.addAction(self._update_action)
         self._menu.addSeparator()
@@ -109,6 +117,7 @@ class TrayController(QSystemTrayIcon):
             secondary_hotkey_label,
             translate_hotkey_label,
             selection_translate_hotkey_label,
+            magnifier_hotkey_label,
         )
         self.activated.connect(self._on_activated)
 
@@ -119,6 +128,7 @@ class TrayController(QSystemTrayIcon):
             self._secondary_hotkey,
             self._translate_hotkey,
             self._selection_translate_hotkey,
+            self._magnifier_hotkey,
         )
 
     def update_hotkey_labels(
@@ -127,24 +137,39 @@ class TrayController(QSystemTrayIcon):
         secondary_hotkey: str = "",
         translate_hotkey: str = "",
         selection_translate_hotkey: str = "",
+        magnifier_hotkey: str = "",
     ) -> None:
-        """Update menu items and tooltip when capture/translate hotkeys change."""
+        """Update menu items and tooltip when capture/translate/magnifier hotkeys change."""
         self._capture_hotkey = capture_hotkey
         self._secondary_hotkey = secondary_hotkey
         self._translate_hotkey = translate_hotkey
         self._selection_translate_hotkey = selection_translate_hotkey
+        self._magnifier_hotkey = magnifier_hotkey
         capture_combo = f"{capture_hotkey} / {secondary_hotkey}" if secondary_hotkey else capture_hotkey
         self._capture_action.setText(f"📷 Chụp màn hình ({capture_combo})")
         if translate_hotkey:
             self._translate_action.setText(f"🌐 Dịch văn bản ({translate_hotkey})")
         else:
             self._translate_action.setText("🌐 Dịch văn bản (Anh ↔ Việt / Tự động)")
+        self._refresh_magnifier_action()
+        parts = [f"{capture_combo} để chụp"]
         if selection_translate_hotkey:
-            self.setToolTip(
-                f"Screenshot AI — {capture_combo} để chụp | {selection_translate_hotkey} để dịch chữ bôi đen"
-            )
+            parts.append(f"{selection_translate_hotkey} dịch chữ bôi đen")
+        if magnifier_hotkey:
+            parts.append(f"{magnifier_hotkey} phóng to")
+        self.setToolTip("Screenshot AI — " + " | ".join(parts))
+
+    def set_magnifier_active(self, active: bool) -> None:
+        """Update the magnifier menu label when zoom state toggles."""
+        self._magnifier_active = active
+        self._refresh_magnifier_action()
+
+    def _refresh_magnifier_action(self) -> None:
+        suffix = f" ({self._magnifier_hotkey})" if self._magnifier_hotkey else ""
+        if self._magnifier_active:
+            self._magnifier_action.setText(f"🔍 Thu nhỏ về 1×{suffix}")
         else:
-            self.setToolTip(f"Screenshot AI — Nhấn {capture_combo} để chụp màn hình")
+            self._magnifier_action.setText(f"🔍 Phóng to màn hình{suffix}")
 
     def update_theme(self, theme_key: str) -> None:
         """Apply ``theme_key`` to the tray icon and context menu."""

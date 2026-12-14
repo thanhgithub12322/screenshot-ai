@@ -1568,6 +1568,494 @@ class TestCustomHotkeysAndTextTranslation(unittest.TestCase):
         ov.deleteLater()
         ann.deleteLater()
 
+    def test_windows_are_not_always_on_top_by_default_and_pin_toggles(self) -> None:
+        from app.ui.quick_translate_popup import QuickTranslatePopup
+        from app.ui.settings_dialog import SettingsDialog
+        from app.ui.translate_window import TranslateWindow
+
+        img = Image.new("RGB", (200, 150), (255, 255, 255))
+        rw = ResultWindow(img, AppConfig())
+        tw = TranslateWindow(AppConfig())
+        qp = QuickTranslatePopup(AppConfig())
+        with patch("app.ui.settings_dialog.is_startup_enabled", return_value=False):
+            dlg = SettingsDialog(AppConfig())
+
+        for win in (rw, tw, qp):
+            self.assertFalse(win._pinned)
+            self.assertFalse(win.pin_btn.isChecked())
+            self.assertFalse(bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+
+            win.pin_btn.click()
+            self.assertTrue(win._pinned)
+            self.assertTrue(win.pin_btn.isChecked())
+            self.assertTrue(bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+
+            win.pin_btn.click()
+            self.assertFalse(win._pinned)
+            self.assertFalse(win.pin_btn.isChecked())
+            self.assertFalse(bool(win.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+
+        self.assertFalse(bool(dlg.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
+
+        rw.close()
+        tw.close()
+        qp.close()
+        dlg.deleteLater()
+
+    def test_win32_activation_pulses_topmost_then_notopmost_when_unpinned(self) -> None:
+        from ctypes import wintypes
+
+        from app.ui.window_utils import _HWND_NOTOPMOST, _HWND_TOPMOST, _activate_win32_window
+
+        mock_user32 = MagicMock()
+        mock_user32.GetForegroundWindow.return_value = 999
+        mock_user32.GetWindowThreadProcessId.return_value = 42
+
+        with patch("app.ui.window_utils._configure_win32_user32", return_value=mock_user32):
+            _activate_win32_window(12345, keep_on_top=False)
+
+        z_order_targets = [call.args[1].value for call in mock_user32.SetWindowPos.call_args_list]
+        self.assertEqual(
+            z_order_targets,
+            [wintypes.HWND(_HWND_TOPMOST).value, wintypes.HWND(_HWND_NOTOPMOST).value],
+        )
+        mock_user32.SetForegroundWindow.assert_called_once()
+
+        mock_user32.reset_mock()
+        with patch("app.ui.window_utils._configure_win32_user32", return_value=mock_user32):
+            _activate_win32_window(12345, keep_on_top=True)
+
+        z_order_targets_pinned = [call.args[1].value for call in mock_user32.SetWindowPos.call_args_list]
+        self.assertEqual(z_order_targets_pinned, [wintypes.HWND(_HWND_TOPMOST).value])
+        mock_user32.SetForegroundWindow.assert_called_once()
+
+    def test_result_display_size_config_and_clamping(self) -> None:
+        from app.config import (
+            DEFAULT_RESULT_FONT_SIZE,
+            DEFAULT_RESULT_SIZE_PRESET,
+            MAX_RESULT_FONT_SIZE,
+            MIN_RESULT_WINDOW_HEIGHT,
+            MIN_RESULT_WINDOW_WIDTH,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            cfg = AppConfig(
+                result_size_preset="custom",
+                result_window_width=1140,
+                result_window_height=820,
+                result_auto_expand=False,
+                result_font_size=18,
+            )
+            save_config(cfg, path)
+            loaded = load_config(path)
+            self.assertEqual(loaded, cfg)
+            self.assertEqual(loaded.effective_result_window_size(), (1140, 820))
+            self.assertEqual(loaded.effective_result_font_size(), 18)
+
+            # Invalid preset, boolean masquerading as int, and out-of-bounds values are sanitized
+            path.write_text(
+                '{"result_size_preset": "giant", "result_window_width": 100, '
+                '"result_window_height": 50, "result_font_size": true}',
+                encoding="utf-8",
+            )
+            sanitized = load_config(path)
+            self.assertEqual(sanitized.result_size_preset, DEFAULT_RESULT_SIZE_PRESET)
+            self.assertEqual(sanitized.result_window_width, MIN_RESULT_WINDOW_WIDTH)
+            self.assertEqual(sanitized.result_window_height, MIN_RESULT_WINDOW_HEIGHT)
+            self.assertEqual(sanitized.result_font_size, DEFAULT_RESULT_FONT_SIZE)
+
+        self.assertEqual(AppConfig(result_size_preset="small").effective_result_window_size(), (800, 600))
+        self.assertEqual(AppConfig(result_size_preset="medium").effective_result_window_size(), (1020, 780))
+        self.assertEqual(AppConfig(result_size_preset="large").effective_result_window_size(), (1280, 900))
+        self.assertEqual(AppConfig(result_size_preset="medium").effective_quick_popup_size(), (780, 440))
+        self.assertEqual(AppConfig(result_font_size=999).effective_result_font_size(), MAX_RESULT_FONT_SIZE)
+
+    def test_result_size_settings_apply_to_windows_and_settings_dialog(self) -> None:
+        from app.translate_service import TranslationResult
+        from app.ui.quick_translate_popup import QuickTranslatePopup
+        from app.ui.settings_dialog import SettingsDialog
+        from app.ui.styles import build_stylesheet
+        from app.ui.translate_window import TranslateWindow
+
+        self.assertIn("font-size: 19px;", build_stylesheet("lavender_blue", result_font_size=19))
+
+        cfg = AppConfig(
+            result_size_preset="custom",
+            result_window_width=700,
+            result_window_height=500,
+            result_auto_expand=False,
+            result_font_size=17,
+        )
+        img = Image.new("RGB", (200, 150), (255, 255, 255))
+        rw = ResultWindow(img, cfg)
+        tw = TranslateWindow(cfg)
+        qp = QuickTranslatePopup(cfg)
+
+        self.assertEqual((rw.width(), rw.height()), (700, 500))
+        self.assertEqual((tw.width(), tw.height()), (700, 500))
+        self.assertEqual((qp.width(), qp.height()), cfg.effective_quick_popup_size())
+        self.assertIn("font-size: 17px;", rw.styleSheet())
+        self.assertIn("font-size: 17px;", tw.styleSheet())
+        self.assertIn("font-size: 17px;", qp.styleSheet())
+
+        # When result_auto_expand=False, long output does not grow the window
+        tw.show()
+        self._app.processEvents()
+        initial_tw_size = (tw.width(), tw.height())
+        long_text = "\n".join(f"Dòng kết quả dài số {i} để kiểm tra tự giãn." for i in range(1, 40))
+        tw.translator._on_translate_done(
+            TranslationResult(translated_text=long_text, mode="en_vi", engine_label="Google Dịch")
+        )
+        tw.translator.fit_result_without_scroll()
+        self._app.processEvents()
+        self.assertEqual((tw.width(), tw.height()), initial_tw_size)
+
+        # Live config update resizes windows and updates result font size
+        updated_cfg = AppConfig(
+            result_size_preset="custom",
+            result_window_width=740,
+            result_window_height=560,
+            result_auto_expand=True,
+            result_font_size=16,
+        )
+        rw.update_config(updated_cfg)
+        tw.update_config(updated_cfg)
+        qp.update_config(updated_cfg)
+        self.assertEqual((rw.width(), rw.height()), (740, 560))
+        self.assertEqual((tw.width(), tw.height()), (740, 560))
+        self.assertEqual((qp.width(), qp.height()), updated_cfg.effective_quick_popup_size())
+        self.assertIn("font-size: 16px;", rw.styleSheet())
+        self.assertIn("font-size: 16px;", tw.styleSheet())
+        self.assertIn("font-size: 16px;", qp.styleSheet())
+
+        # SettingsDialog preset <-> custom spinboxes sync and roundtrip
+        small_cfg = AppConfig(
+            result_size_preset="small",
+            result_window_width=800,
+            result_window_height=600,
+            result_auto_expand=False,
+            result_font_size=17,
+        )
+        with patch("app.ui.settings_dialog.is_startup_enabled", return_value=False):
+            dlg = SettingsDialog(small_cfg)
+            self.assertEqual(dlg.result_size_preset_combo.currentData(), "small")
+            self.assertEqual((dlg.result_width_spin.value(), dlg.result_height_spin.value()), (800, 600))
+            self.assertEqual(dlg.result_font_spin.value(), 17)
+            self.assertFalse(dlg.auto_expand_checkbox.isChecked())
+
+            large_idx = dlg.result_size_preset_combo.findData("large")
+            dlg.result_size_preset_combo.setCurrentIndex(large_idx)
+            self.assertEqual((dlg.result_width_spin.value(), dlg.result_height_spin.value()), (1280, 900))
+
+            dlg.result_width_spin.setValue(1100)
+            self.assertEqual(dlg.result_size_preset_combo.currentData(), "custom")
+            dlg.result_font_spin.setValue(20)
+            dlg.auto_expand_checkbox.setChecked(True)
+
+            built = dlg.build_config()
+            self.assertEqual(built.result_size_preset, "custom")
+            self.assertEqual(built.result_window_width, 1100)
+            self.assertEqual(built.result_window_height, 900)
+            self.assertEqual(built.result_font_size, 20)
+            self.assertTrue(built.result_auto_expand)
+            dlg.deleteLater()
+
+        rw.close()
+        tw.close()
+        qp.close()
+
+
+class TestInlineOverlayTextSelection(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_extract_inline_boxes_and_document_selection(self) -> None:
+        from app.ocr_service import InlineTextDocument, extract_inline_text_boxes
+
+        img = Image.new("RGB", (620, 120), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        font = ImageFont.truetype("C:/Windows/Fonts/segoeui.ttf", 20)
+        draw.text((20, 20), "Xin chào Việt Nam", fill=(0, 0, 0), font=font)
+        draw.text((20, 68), "Line two here", fill=(0, 0, 0), font=font)
+
+        lines = extract_inline_text_boxes(img)
+        self.assertGreaterEqual(len(lines), 2)
+
+        doc = InlineTextDocument.from_pixel_lines(lines, img.size, QRect(100, 50, 620, 120))
+        self.assertFalse(doc.is_empty())
+        full = doc.full_text()
+        self.assertIn("Xin chào Việt Nam", full)
+        self.assertIn("Line two here", full)
+
+        # Hit test inside the first word and verify word bounds + selection rects
+        first_word_center = doc.word_rects[0].center()
+        char_idx = doc.hit_test_char(first_word_center)
+        self.assertIsNotNone(char_idx)
+        assert char_idx is not None
+        ws, we = doc.word_bounds_at(char_idx)
+        self.assertEqual(doc.extract_range(ws, we), "Xin")
+        self.assertGreaterEqual(len(doc.selection_rects(0, doc.char_count() - 1)), 2)
+
+    def test_overlay_inline_text_drag_copy_without_new_window(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtTest import QTest
+        from app.ocr_service import InlineCharBox, InlineLineBox, InlineWordBox
+
+        img = Image.new("RGB", (500, 300), (248, 250, 252))
+        snap = ScreenSnapshot(image=img, left=0, top=0, width=500, height=300)
+        overlay = SelectionOverlay(snap)
+        overlay.resize(500, 300)
+        overlay.show()
+        self._app.processEvents()
+
+        # By default, inline text selection is OFF and does NOT auto-scan when creating a selection
+        self.assertFalse(overlay._inline_text_enabled)
+        self.assertFalse(overlay._toolbar.inline_text_toggle_btn.isChecked())
+        with patch.object(overlay, "_start_inline_text_scan") as mock_scan:
+            QTest.mousePress(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(40, 40))
+            QTest.mouseMove(overlay, QPoint(360, 180))
+            QTest.mouseRelease(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(360, 180))
+            self._app.processEvents()
+            mock_scan.assert_not_called()
+
+        # Clicking "Chọn chữ" activates inline text mode and starts scanning
+        with patch.object(overlay, "_start_inline_text_scan") as mock_scan:
+            overlay._toolbar.inline_text_toggle_btn.click()
+            self._app.processEvents()
+            self.assertTrue(overlay._inline_text_enabled)
+            self.assertTrue(overlay._toolbar.inline_text_toggle_btn.isChecked())
+            mock_scan.assert_called_once()
+
+        # Inject deterministic OCR boxes for fast UI interaction test
+        lines = [
+            InlineLineBox(
+                words=(
+                    InlineWordBox(
+                        text="Hello",
+                        x1=10.0,
+                        y1=12.0,
+                        x2=70.0,
+                        y2=32.0,
+                        chars=tuple(
+                            InlineCharBox(ch, 10.0 + i * 12.0, 12.0, 22.0 + i * 12.0, 32.0)
+                            for i, ch in enumerate("Hello")
+                        ),
+                    ),
+                    InlineWordBox(
+                        text="World",
+                        x1=82.0,
+                        y1=12.0,
+                        x2=152.0,
+                        y2=32.0,
+                        chars=tuple(
+                            InlineCharBox(ch, 82.0 + i * 14.0, 12.0, 96.0 + i * 14.0, 32.0)
+                            for i, ch in enumerate("World")
+                        ),
+                        end_of_line=True,
+                    ),
+                ),
+                x1=10.0,
+                y1=12.0,
+                x2=152.0,
+                y2=32.0,
+            )
+        ]
+        overlay.set_inline_text_lines(lines, (overlay._selection.width(), overlay._selection.height()))
+        self.assertEqual(overlay._inline_doc.word_count(), 2)
+
+        ocr_requests: list[object] = []
+        overlay.ocr_requested.connect(ocr_requests.append)
+
+        # Drag across "Hello" -> "World" directly on the overlay
+        w0 = overlay._inline_doc.word_rects[0]
+        w1 = overlay._inline_doc.word_rects[1]
+        p_start = QPoint(round(w0.left()) + 1, round(w0.center().y()))
+        p_end = QPoint(round(w1.right()) - 1, round(w1.center().y()))
+        QTest.mousePress(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p_start)
+        QTest.mouseMove(overlay, p_end)
+        QTest.mouseRelease(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p_end)
+        self._app.processEvents()
+
+        selected = overlay.selected_inline_text()
+        self.assertEqual(selected, "Hello World")
+        self.assertTrue(overlay._text_pill.isVisible())
+
+        # Ctrl+C copies selected text in-place and does not close or emit ocr_requested
+        QGuiApplication.clipboard().setText("")
+        QTest.keyClick(overlay, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        self._app.processEvents()
+        self.assertEqual(QGuiApplication.clipboard().text(), selected)
+        self.assertEqual(ocr_requests, [])
+        self.assertTrue(overlay.isVisible())
+
+        # Ctrl+A selects all detected text; copy_all_inline_btn copies full text
+        QTest.keyClick(overlay, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        self._app.processEvents()
+        self.assertEqual(overlay.selected_inline_text(), "Hello World")
+
+        QGuiApplication.clipboard().setText("")
+        overlay._toolbar.copy_all_inline_btn.click()
+        self._app.processEvents()
+        self.assertEqual(QGuiApplication.clipboard().text(), "Hello World")
+
+        # Double-click on first word selects only "Hello"
+        QTest.mouseDClick(overlay, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p_start)
+        self._app.processEvents()
+        self.assertEqual(overlay.selected_inline_text(), "Hello")
+
+        overlay.close()
+        overlay.deleteLater()
+
+
+class TestSmoothMagnifier(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_scroll_hotkey_parsing_and_normalization(self) -> None:
+        from app.hotkey import MOD_WIN, normalize_scroll_hotkey, parse_scroll_hotkey
+
+        mods = parse_scroll_hotkey("ctrl + alt + scroll")
+        self.assertEqual(mods, MOD_CONTROL | MOD_ALT)
+        self.assertEqual(normalize_scroll_hotkey("alt+ctrl+wheel"), "Ctrl+Alt+Scroll")
+        self.assertEqual(parse_scroll_hotkey("Win+Shift+MouseWheel"), MOD_WIN | MOD_SHIFT)
+
+        for bad in ("", "Scroll", "Ctrl+Q", "Ctrl+Alt", "Ctrl+Scroll+Scroll"):
+            with self.assertRaises(ValueError):
+                parse_scroll_hotkey(bad)
+
+    def test_magnifier_math_cursor_anchoring_and_zoom_steps(self) -> None:
+        from app.magnifier import compute_cursor_anchored_offset, compute_next_zoom, exp_lerp
+
+        z1 = compute_next_zoom(1.0, 120)
+        self.assertGreater(z1, 1.1)
+        z2 = compute_next_zoom(z1, 120)
+        self.assertGreater(z2, z1)
+        # Zooming back down from just above 1.0 snaps cleanly to 1.0
+        self.assertEqual(compute_next_zoom(1.12, -120), 1.0)
+
+        # Anchor invariant: x_offset + u * (mon_w / z) == cursor_x
+        mon_l, mon_t, mon_w, mon_h = 0, 0, 2560, 1440
+        cx, cy = 832.0, 512.0
+        z = 2.5
+        ox, oy = compute_cursor_anchored_offset(cx, cy, z, mon_l, mon_t, mon_w, mon_h)
+        u = (cx - mon_l) / mon_w
+        v = (cy - mon_t) / mon_h
+        self.assertAlmostEqual(ox + u * (mon_w / z), cx, places=5)
+        self.assertAlmostEqual(oy + v * (mon_h / z), cy, places=5)
+
+        # Edge bounds stay inside monitor
+        ox_edge, oy_edge = compute_cursor_anchored_offset(2560, 1440, z, mon_l, mon_t, mon_w, mon_h)
+        self.assertAlmostEqual(ox_edge, 2560 - 2560 / z, places=5)
+        self.assertAlmostEqual(oy_edge, 1440 - 1440 / z, places=5)
+
+        val = exp_lerp(1.0, 3.0, 14.0, 0.05)
+        self.assertGreater(val, 1.0)
+        self.assertLess(val, 3.0)
+
+    def test_magnifier_controller_lifecycle_and_config(self) -> None:
+        from app.magnifier import SmoothMagnifierController
+
+        cfg = AppConfig(magnifier_enabled=True, magnifier_mode="fullscreen", magnifier_default_zoom=2.75)
+        ctrl = SmoothMagnifierController(cfg)
+        with (
+            patch.object(ctrl._win32_mag, "apply", return_value=True) as mock_apply,
+            patch.object(ctrl._win32_mag, "reset") as mock_reset,
+            patch("app.magnifier.get_physical_cursor_pos", return_value=(500, 400)),
+            patch("app.magnifier.get_monitor_rect_at", return_value=(0, 0, 1920, 1080)),
+        ):
+            states: list[tuple[bool, float]] = []
+            ctrl.state_changed.connect(lambda a, z: states.append((a, z)))
+
+            ctrl.on_wheel(120, 500, 400)
+            self.assertTrue(ctrl.is_active())
+            self.assertGreater(ctrl.target_zoom(), 1.1)
+            ctrl._last_tick -= 0.02
+            ctrl._on_tick()
+            self.assertTrue(mock_apply.called)
+
+            ctrl.toggle()
+            self.assertEqual(ctrl.target_zoom(), 1.0)
+            ctrl.reset(immediate=True)
+            self.assertFalse(ctrl.is_active())
+            self.assertTrue(mock_reset.called)
+            self.assertEqual(states[0][0], True)
+            self.assertEqual(states[-1], (False, 1.0))
+
+            ctrl.toggle()
+            self.assertAlmostEqual(ctrl.target_zoom(), 2.75)
+            ctrl.dispose()
+
+    def test_settings_dialog_and_tray_magnifier_integration(self) -> None:
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QWheelEvent
+        from app.ui.settings_dialog import SettingsDialog
+        from app.ui.tray import TrayController
+
+        cfg = AppConfig(
+            magnifier_enabled=True,
+            magnifier_scroll_hotkey="Ctrl+Alt+Scroll",
+            magnifier_toggle_hotkey="Ctrl+Alt+Z",
+            magnifier_mode="lens",
+            magnifier_smoothness="ultra",
+            magnifier_default_zoom=3.25,
+            magnifier_bitmap_smoothing=False,
+        )
+        with patch("app.ui.settings_dialog.is_startup_enabled", return_value=False):
+            dlg = SettingsDialog(cfg)
+            self.assertTrue(dlg.magnifier_enabled_checkbox.isChecked())
+            self.assertEqual(dlg.magnifier_scroll_hotkey_input.text(), "Ctrl+Alt+Scroll")
+            self.assertEqual(dlg.magnifier_toggle_hotkey_input.text(), "Ctrl+Alt+Z")
+            self.assertEqual(dlg.magnifier_mode_combo.currentData(), "lens")
+            self.assertEqual(dlg.magnifier_smoothness_combo.currentData(), "ultra")
+            self.assertAlmostEqual(dlg.magnifier_zoom_spin.value(), 3.25)
+            self.assertFalse(dlg.magnifier_smoothing_checkbox.isChecked())
+
+            # Simulate recording Ctrl+Shift+Scroll via wheelEvent
+            dlg.magnifier_scroll_hotkey_input.start_recording()
+            wheel_ev = QWheelEvent(
+                QPointF(10, 10),
+                QPointF(10, 10),
+                QPoint(0, 120),
+                QPoint(0, 120),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            dlg.magnifier_scroll_hotkey_input.wheelEvent(wheel_ev)
+            self.assertEqual(dlg.magnifier_scroll_hotkey_input.text(), "Ctrl+Shift+Scroll")
+
+            built = dlg.build_config()
+            self.assertEqual(built.magnifier_scroll_hotkey, "Ctrl+Shift+Scroll")
+            self.assertEqual(built.magnifier_mode, "lens")
+            self.assertEqual(built.magnifier_smoothness, "ultra")
+            self.assertAlmostEqual(built.magnifier_default_zoom, 3.25)
+            self.assertFalse(built.magnifier_bitmap_smoothing)
+            dlg.deleteLater()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            save_config(built, path)
+            loaded = load_config(path)
+            self.assertEqual(loaded, built)
+
+        tray = TrayController(
+            "Ctrl+Shift+Q",
+            magnifier_hotkey_label="Ctrl+Alt+Scroll",
+        )
+        self.assertIn("Ctrl+Alt+Scroll", tray._magnifier_action.text())
+        tray.set_magnifier_active(True)
+        self.assertIn("1×", tray._magnifier_action.text())
+        tray.set_magnifier_active(False)
+        self.assertIn("Phóng to", tray._magnifier_action.text())
+
 
 if __name__ == "__main__":
     unittest.main()

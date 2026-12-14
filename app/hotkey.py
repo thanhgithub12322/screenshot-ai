@@ -302,6 +302,68 @@ def parse_hotkey(shortcut: str) -> tuple[int, int]:
     return modifiers | MOD_NOREPEAT, vk_code
 
 
+_SCROLL_TOKENS = frozenset({"SCROLL", "WHEEL", "MOUSEWHEEL"})
+
+
+def parse_scroll_hotkey(shortcut: str) -> int:
+    """Parse a modifier+scroll combo like 'Ctrl+Alt+Scroll' into a Win32 modifier bitmask."""
+    parts = [p.strip().upper() for p in shortcut.split("+") if p.strip()]
+    if not parts:
+        raise ValueError("Phím cuộn phóng to không được để trống.")
+
+    modifiers = 0
+    has_scroll = False
+    for part in parts:
+        if part in ("CTRL", "CONTROL"):
+            modifiers |= MOD_CONTROL
+        elif part == "SHIFT":
+            modifiers |= MOD_SHIFT
+        elif part == "ALT":
+            modifiers |= MOD_ALT
+        elif part in ("WIN", "META", "SUPER"):
+            modifiers |= MOD_WIN
+        elif part in _SCROLL_TOKENS:
+            if has_scroll:
+                raise ValueError(f"Lặp từ khóa 'Scroll' trong '{shortcut}'.")
+            has_scroll = True
+        else:
+            raise ValueError(
+                f"Phím '{part}' không hợp lệ cho tổ hợp cuộn chuột. "
+                "Hãy dùng phím bổ trợ + Scroll (vd: Ctrl+Alt+Scroll)."
+            )
+
+    if not has_scroll:
+        raise ValueError(f"Thiếu '+Scroll' trong tổ hợp '{shortcut}' (vd: Ctrl+Alt+Scroll).")
+    if modifiers == 0:
+        raise ValueError("Cần giữ ít nhất 1 phím bổ trợ (Ctrl, Alt, Shift hoặc Win) kèm cuộn chuột.")
+    return modifiers
+
+
+def normalize_scroll_hotkey(shortcut: str) -> str:
+    """Validate and return canonical string like 'Ctrl+Alt+Scroll'."""
+    mods = parse_scroll_hotkey(shortcut)
+    tokens: list[str] = []
+    if mods & MOD_CONTROL:
+        tokens.append("Ctrl")
+    if mods & MOD_ALT:
+        tokens.append("Alt")
+    if mods & MOD_SHIFT:
+        tokens.append("Shift")
+    if mods & MOD_WIN:
+        tokens.append("Win")
+    tokens.append("Scroll")
+    return "+".join(tokens)
+
+
+def format_scroll_hotkey_from_qt(modifiers: Qt.KeyboardModifier | int) -> str | None:
+    """Convert Qt keyboard modifiers into '<Mods>+Scroll', or None if no modifiers held."""
+    tokens = format_qt_modifiers(modifiers)
+    if not tokens:
+        return None
+    tokens.append("Scroll")
+    return "+".join(tokens)
+
+
 class _HotkeyNativeFilter(QAbstractNativeEventFilter):
     """Qt native event filter that listens for Windows WM_HOTKEY messages."""
 

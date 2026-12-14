@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.config import DEFAULT_UI_THEME
+from app.config import (
+    DEFAULT_RESULT_FONT_SIZE,
+    DEFAULT_UI_THEME,
+    MAX_RESULT_FONT_SIZE,
+    MIN_RESULT_FONT_SIZE,
+)
 
 
 @dataclass(frozen=True)
@@ -678,9 +683,14 @@ def get_theme(theme_key: str) -> ThemePalette:
     return THEME_PALETTES.get(theme_key, THEME_PALETTES[DEFAULT_UI_THEME])
 
 
-def build_stylesheet(theme_key: str = DEFAULT_UI_THEME) -> str:
+def build_stylesheet(
+    theme_key: str = DEFAULT_UI_THEME,
+    *,
+    result_font_size: int = DEFAULT_RESULT_FONT_SIZE,
+) -> str:
     """Build the complete Qt stylesheet for ``theme_key``."""
     t = get_theme(theme_key)
+    font_px = max(MIN_RESULT_FONT_SIZE, min(MAX_RESULT_FONT_SIZE, int(result_font_size)))
     return f"""
 QWidget {{
     background-color: {t.window_bg};
@@ -1012,7 +1022,7 @@ QPushButton#DangerBtn:hover {{
     color: #FFFFFF;
 }}
 
-QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox {{
+QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox, QSpinBox, QDoubleSpinBox {{
     background-color: {t.input_bg};
     color: {t.text_primary};
     border: 1.5px solid {t.border};
@@ -1022,12 +1032,21 @@ QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox {{
     selection-color: {t.selection_text};
 }}
 
-QPlainTextEdit, QTextBrowser {{
-    font-size: 13.5px;
+QSpinBox, QDoubleSpinBox {{
+    padding: 6px 10px;
 }}
 
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{
+QPlainTextEdit, QTextBrowser {{
+    font-size: {font_px}px;
+}}
+
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
     border: 2px solid {t.focus_border};
+}}
+
+QScrollArea {{
+    background: transparent;
+    border: none;
 }}
 
 QComboBox::drop-down {{

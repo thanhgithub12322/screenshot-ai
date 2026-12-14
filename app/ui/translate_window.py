@@ -25,6 +25,7 @@ from app.config import AppConfig
 from app.gemini_client import friendly_ai_error
 from app.translate_service import TRANSLATION_MODES, TranslationResult, translate_text
 from app.ui.styles import build_stylesheet
+from app.ui.window_utils import resize_window_clamped, set_window_pinned
 
 
 def expand_window_to_fit_text(
@@ -403,14 +404,16 @@ class TranslatorWidget(QWidget):
 
     def fit_result_without_scroll(self) -> None:
         """Auto-expand the host window (within screen bounds) so translation text fits without scrolling."""
-        if not self.target_edit.toPlainText().strip():
+        if not self._config.result_auto_expand or not self.target_edit.toPlainText().strip():
             return
+        host = self.window()
+        host_w = host.width() if host is not None else 1360
         expand_window_to_fit_text(
-            self.window(),
+            host,
             self.target_edit,
             extra_padding=16,
-            min_height=480,
-            max_width_cap=1360,
+            min_height=360,
+            max_width_cap=max(1360, host_w),
         )
         self.target_edit.verticalScrollBar().setValue(0)
 
@@ -523,14 +526,15 @@ class TranslateWindow(QWidget):
     def __init__(self, config: AppConfig) -> None:
         super().__init__(None)
         self._config = config
-        self._pinned = True
+        self._pinned = False
 
         self.setWindowTitle("Dịch văn bản — Screenshot AI")
-        self.apply_theme(self._config.ui_theme)
+        self.apply_theme(self._config.ui_theme, result_font_size=self._config.effective_result_font_size())
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumSize(680, 480)
-        self.resize(980, 720)
+        self.setWindowFlags(Qt.WindowType.Window)
+        self.setMinimumSize(540, 360)
+        init_w, init_h = self._config.effective_result_window_size()
+        self.resize(init_w, init_h)
 
         self._build_ui()
         self._center_on_screen()
@@ -556,7 +560,8 @@ class TranslateWindow(QWidget):
         self.pin_btn = QPushButton("📌 Ghim")
         self.pin_btn.setObjectName("CompactBtn")
         self.pin_btn.setCheckable(True)
-        self.pin_btn.setChecked(True)
+        self.pin_btn.setChecked(False)
+        self.pin_btn.setToolTip("Ghim cửa sổ luôn nổi trên các ứng dụng khác")
         self.pin_btn.clicked.connect(self._toggle_pin)
 
         self.settings_btn = QPushButton("⚙️ Cài đặt")
@@ -573,15 +578,20 @@ class TranslateWindow(QWidget):
         self.translator = TranslatorWidget(self._config, parent=self)
         root.addWidget(self.translator, 1)
 
-    def apply_theme(self, theme_key: str) -> None:
-        """Apply ``theme_key`` to the translator window."""
-        self.setStyleSheet(build_stylesheet(theme_key))
+    def apply_theme(self, theme_key: str, *, result_font_size: int | None = None) -> None:
+        """Apply ``theme_key`` and result font size to the translator window."""
+        font_px = result_font_size if result_font_size is not None else self._config.effective_result_font_size()
+        self.setStyleSheet(build_stylesheet(theme_key, result_font_size=font_px))
 
     def update_config(self, config: AppConfig) -> None:
         """Apply updated configuration to the translator."""
+        prev_size = self._config.effective_result_window_size()
         self._config = config
         self.translator.update_config(config)
-        self.apply_theme(config.ui_theme)
+        self.apply_theme(config.ui_theme, result_font_size=config.effective_result_font_size())
+        new_size = config.effective_result_window_size()
+        if new_size != prev_size and not self.isMaximized():
+            resize_window_clamped(self, new_size[0], new_size[1], min_width=480, min_height=360, center=False)
 
     def _toggle_maximize(self, checked: bool) -> None:
         if checked:
@@ -593,17 +603,17 @@ class TranslateWindow(QWidget):
 
     def _toggle_pin(self) -> None:
         self._pinned = self.pin_btn.isChecked()
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._pinned)
-        self.show()
+        set_window_pinned(self, self._pinned)
 
     def _center_on_screen(self) -> None:
-        screen = QGuiApplication.primaryScreen().availableGeometry()
-        w = min(self.width(), max(480, screen.width() - 32))
-        h = min(self.height(), max(420, screen.height() - 32))
-        self.resize(w, h)
-        x = screen.x() + (screen.width() - w) // 2
-        y = screen.y() + (screen.height() - h) // 2
-        self.move(x, y)
+        resize_window_clamped(
+            self,
+            self.width(),
+            self.height(),
+            min_width=480,
+            min_height=360,
+            center=True,
+        )
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.translator.cleanup()

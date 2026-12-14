@@ -6,7 +6,7 @@ from enum import Enum, auto
 import math
 
 from PIL import Image
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from app.capture import ScreenSnapshot
 from app.config import DEFAULT_UI_THEME
+from app.ocr_service import InlineTextDocument, extract_inline_text_boxes
 from app.ui.annotations import (
     Annotation,
     AnnotationStore,
@@ -47,6 +48,7 @@ class _DragMode(Enum):
     CREATE = auto()
     MOVE = auto()
     DRAW = auto()
+    TEXT_SELECT = auto()
     RESIZE_TL = auto()
     RESIZE_T = auto()
     RESIZE_TR = auto()
@@ -55,6 +57,66 @@ class _DragMode(Enum):
     RESIZE_B = auto()
     RESIZE_BL = auto()
     RESIZE_L = auto()
+
+
+_LIVE_OCR_WORKERS: set[QThread] = set()
+
+
+class _InlineTextWorker(QThread):
+    """Background worker extracting word/char bounding boxes for inline overlay selection."""
+
+    finished_ok = Signal(int, object)  # job_id, list[InlineLineBox]
+
+    def __init__(self, job_id: int, image: Image.Image) -> None:
+        super().__init__(None)
+        self._job_id = job_id
+        self._image = image
+
+    def run(self) -> None:
+        try:
+            lines = extract_inline_text_boxes(self._image)
+        except Exception:
+            lines = []
+        self.finished_ok.emit(self._job_id, lines)
+
+
+class _TextSelectionPill(QFrame):
+    """Floating mini action pill shown near inline selected text on the overlay."""
+
+    copy_clicked = Signal()
+    copy_close_clicked = Signal()
+    clear_clicked = Signal()
+
+    def __init__(self, parent: QWidget, *, theme_key: str = DEFAULT_UI_THEME) -> None:
+        super().__init__(parent)
+        self.setObjectName("ToolbarCard")
+        self.setStyleSheet(build_stylesheet(theme_key))
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(6, 5, 6, 5)
+        row.setSpacing(5)
+
+        self.copy_btn = QPushButton("📋 Copy chữ (Ctrl+C)")
+        self.copy_btn.setObjectName("PrimaryBtn")
+        self.copy_btn.setToolTip("Sao chép đoạn chữ đang chọn vào Clipboard (giữ nguyên ảnh chụp)")
+        self.copy_btn.clicked.connect(self.copy_clicked.emit)
+
+        self.copy_close_btn = QPushButton("✓ Copy & Đóng")
+        self.copy_close_btn.setObjectName("CompactBtn")
+        self.copy_close_btn.setToolTip("Sao chép đoạn chữ đang chọn và đóng màn hình chụp")
+        self.copy_close_btn.clicked.connect(self.copy_close_clicked.emit)
+
+        self.clear_btn = QPushButton("✕")
+        self.clear_btn.setObjectName("DangerBtn")
+        self.clear_btn.setFixedWidth(28)
+        self.clear_btn.setToolTip("Bỏ chọn văn bản")
+        self.clear_btn.clicked.connect(self.clear_clicked.emit)
+
+        row.addWidget(self.copy_btn)
+        row.addWidget(self.copy_close_btn)
+        row.addWidget(self.clear_btn)
+        self.adjustSize()
 
 
 class _ActionToolbar(QFrame):
@@ -68,6 +130,8 @@ class _ActionToolbar(QFrame):
     ai_submitted = Signal(str)
     copy_image_clicked = Signal()
     save_image_clicked = Signal()
+    inline_text_toggled = Signal(bool)
+    copy_all_inline_clicked = Signal()
     cancel_clicked = Signal()
 
     def __init__(self, parent: QWidget, *, theme_key: str = DEFAULT_UI_THEME) -> None:
@@ -185,6 +249,33 @@ class _ActionToolbar(QFrame):
         ocr_translate_row.addStretch(1)
         root.addLayout(ocr_translate_row)
 
+        inline_row = QHBoxLayout()
+        inline_row.setContentsMargins(0, 0, 0, 0)
+        inline_row.setSpacing(6)
+
+        self.inline_text_toggle_btn = QPushButton("🔤 Chọn chữ")
+        self.inline_text_toggle_btn.setObjectName("ChipBtn")
+        self.inline_text_toggle_btn.setCheckable(True)
+        self.inline_text_toggle_btn.setChecked(False)
+        self.inline_text_toggle_btn.setToolTip(
+            "Nhấn để nhận diện và bôi đen văn bản ngay trên ảnh chụp (không mở cửa sổ mới)"
+        )
+        self.inline_text_toggle_btn.toggled.connect(self.inline_text_toggled.emit)
+
+        self.copy_all_inline_btn = QPushButton("📋 Copy hết chữ")
+        self.copy_all_inline_btn.setObjectName("CompactBtn")
+        self.copy_all_inline_btn.setEnabled(False)
+        self.copy_all_inline_btn.setToolTip("Sao chép toàn bộ chữ nhận diện được trong vùng ảnh (Ctrl+A chọn tất cả)")
+        self.copy_all_inline_btn.clicked.connect(self.copy_all_inline_clicked.emit)
+
+        self.inline_status_label = QLabel("Nhấn 'Chọn chữ' để bôi đen chữ ngay trên ảnh")
+        self.inline_status_label.setObjectName("MutedLabel")
+
+        inline_row.addWidget(self.inline_text_toggle_btn)
+        inline_row.addWidget(self.copy_all_inline_btn)
+        inline_row.addWidget(self.inline_status_label, 1)
+        root.addLayout(inline_row)
+
         draw_divider = QFrame()
         draw_divider.setObjectName("Divider")
         root.addWidget(draw_divider)
@@ -238,7 +329,30 @@ class _ActionToolbar(QFrame):
         self.prompt_input.clear()
         self.ai_panel.hide()
         self.draw_toolbar.reset()
+        self.inline_text_toggle_btn.blockSignals(True)
+        self.inline_text_toggle_btn.setChecked(False)
+        self.inline_text_toggle_btn.blockSignals(False)
+        self.update_inline_text_state(active=False, scanning=False, word_count=0)
         self.adjustSize()
+
+    def update_inline_text_state(self, *, active: bool = True, scanning: bool, word_count: int) -> None:
+        """Update inline text status badge and Copy All button."""
+        if scanning:
+            self.inline_text_toggle_btn.setText("⏳ Đang quét chữ...")
+            self.copy_all_inline_btn.setEnabled(False)
+            self.inline_status_label.setText("Đang nhận diện văn bản trên ảnh...")
+        elif not active:
+            self.inline_text_toggle_btn.setText("🔤 Chọn chữ")
+            self.copy_all_inline_btn.setEnabled(False)
+            self.inline_status_label.setText("Nhấn 'Chọn chữ' để bôi đen chữ ngay trên ảnh")
+        elif word_count > 0:
+            self.inline_text_toggle_btn.setText(f"🔤 Chọn chữ ({word_count})")
+            self.copy_all_inline_btn.setEnabled(True)
+            self.inline_status_label.setText("Kéo bôi đen trực tiếp trên chữ để Copy (Ctrl+C)")
+        else:
+            self.inline_text_toggle_btn.setText("🔤 Chọn chữ (0)")
+            self.copy_all_inline_btn.setEnabled(False)
+            self.inline_status_label.setText("Không phát hiện chữ trong vùng này")
 
     def _toggle_ai_bar(self) -> None:
         visible = not self.ai_panel.isVisible()
@@ -306,6 +420,25 @@ class SelectionOverlay(QWidget):
         self._hover_pos: QPoint | None = None
         self._copied_color_note = ""
 
+        self._inline_text_enabled = False
+        self._inline_doc = InlineTextDocument()
+        self._inline_scanned_selection = QRect()
+        self._ocr_job_id = 0
+        self._ocr_scanning = False
+        self._text_sel_anchor: int | None = None
+        self._text_sel_focus: int | None = None
+        self._hovered_word_idx: int | None = None
+        self._inline_toast_text = ""
+        self._inline_toast_timer = QTimer(self)
+        self._inline_toast_timer.setSingleShot(True)
+        self._inline_toast_timer.timeout.connect(self._clear_inline_toast)
+
+        self._text_pill = _TextSelectionPill(self, theme_key=self._theme.key)
+        self._text_pill.hide()
+        self._text_pill.copy_clicked.connect(self._copy_selected_inline_text)
+        self._text_pill.copy_close_clicked.connect(self._copy_selected_inline_text_and_close)
+        self._text_pill.clear_clicked.connect(self._clear_inline_text_selection)
+
         self._toolbar = _ActionToolbar(self, theme_key=self._theme.key)
         self._toolbar.hide()
         self._toolbar.ocr_clicked.connect(self._on_ocr)
@@ -316,6 +449,8 @@ class SelectionOverlay(QWidget):
         self._toolbar.ai_submitted.connect(self._on_ai)
         self._toolbar.copy_image_clicked.connect(self._on_copy_image)
         self._toolbar.save_image_clicked.connect(self._on_save_image)
+        self._toolbar.inline_text_toggled.connect(self._on_inline_text_toggled)
+        self._toolbar.copy_all_inline_clicked.connect(self._copy_all_inline_text)
         self._toolbar.cancel_clicked.connect(self._cancel)
 
         self._toolbar.draw_toolbar.tool_changed.connect(self._on_draw_tool_changed)
@@ -349,6 +484,14 @@ class SelectionOverlay(QWidget):
             inner = QPainterPath()
             inner.addRect(self._selection)
             painter.fillPath(path.subtracted(inner), overlay_color)
+
+            # Render inline recognized text overlays & active text selection
+            if (
+                self._inline_text_enabled
+                and self._toolbar.draw_toolbar.current_tool() == DrawTool.SELECT
+                and not self._inline_doc.is_empty()
+            ):
+                self._paint_inline_text_overlay(painter)
 
             # Render annotations clipped inside the selected region
             if self._annotations.has_items() or self._active_annotation is not None:
@@ -391,6 +534,46 @@ class SelectionOverlay(QWidget):
         else:
             painter.fillRect(self.rect(), overlay_color)
             self._paint_top_hint(painter, "Kéo chuột để chọn vùng cần xử lý  •  Nhấn ESC để hủy")
+
+        if self._inline_toast_text:
+            self._paint_top_hint(painter, self._inline_toast_text)
+
+    def _paint_inline_text_overlay(self, painter: QPainter) -> None:
+        """Paint subtle word indicators, hover highlight, and active text selection rects."""
+        painter.save()
+        painter.setClipRect(self._selection)
+
+        accent = QColor(self._theme.overlay_border)
+        base_fill = QColor(accent.red(), accent.green(), accent.blue(), 22)
+        hover_fill = QColor(accent.red(), accent.green(), accent.blue(), 56)
+        underline_pen = QPen(QColor(accent.red(), accent.green(), accent.blue(), 135), 1.3)
+        hover_pen = QPen(QColor(accent.red(), accent.green(), accent.blue(), 210), 1.5)
+
+        for idx, wrect in enumerate(self._inline_doc.word_rects):
+            padded = wrect.adjusted(-1.5, -1.0, 1.5, 1.0)
+            if idx == self._hovered_word_idx:
+                painter.setPen(hover_pen)
+                painter.setBrush(hover_fill)
+                painter.drawRoundedRect(padded, 3.0, 3.0)
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(base_fill)
+                painter.drawRoundedRect(padded, 3.0, 3.0)
+                painter.setPen(underline_pen)
+                y_line = padded.bottom()
+                painter.drawLine(QPointF(padded.left(), y_line), QPointF(padded.right(), y_line))
+
+        if self._has_selected_text():
+            assert self._text_sel_anchor is not None and self._text_sel_focus is not None
+            sel_rects = self._inline_doc.selection_rects(self._text_sel_anchor, self._text_sel_focus)
+            sel_fill = QColor(59, 130, 246, 110)
+            sel_border = QPen(QColor(37, 99, 235, 220), 1.2)
+            painter.setPen(sel_border)
+            painter.setBrush(sel_fill)
+            for rect in sel_rects:
+                painter.drawRoundedRect(rect, 3.0, 3.0)
+
+        painter.restore()
 
     def _paint_top_hint(self, painter: QPainter, text: str) -> None:
         metrics = painter.fontMetrics()
@@ -468,10 +651,26 @@ class SelectionOverlay(QWidget):
                 self._drag_origin = pos
                 self._initial_selection = QRect(self._selection)
                 self._toolbar.hide()
+                self._text_pill.hide()
                 return
 
             if tool == DrawTool.SELECT:
+                if (
+                    self._inline_text_enabled
+                    and not self._inline_doc.is_empty()
+                    and not (event.modifiers() & Qt.KeyboardModifier.AltModifier)
+                ):
+                    hit_char = self._inline_doc.hit_test_char(pos_f, padding=6.0)
+                    if hit_char is not None:
+                        self._drag_mode = _DragMode.TEXT_SELECT
+                        self._text_sel_anchor = hit_char
+                        self._text_sel_focus = hit_char
+                        self._text_pill.hide()
+                        self.update()
+                        return
+
                 if self._selection.contains(pos):
+                    self._clear_inline_text_selection()
                     self._drag_mode = _DragMode.MOVE
                     self._drag_origin = pos
                     self._initial_selection = QRect(self._selection)
@@ -523,6 +722,7 @@ class SelectionOverlay(QWidget):
                 return
 
         # Start a fresh selection
+        self._clear_inline_text_doc()
         self._annotations.reset()
         self._sync_draw_history()
         self._toolbar.reset()
@@ -532,14 +732,58 @@ class SelectionOverlay(QWidget):
         self._selection = QRect(pos, QSize(0, 0))
         self.update()
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if (
+            self._has_valid_selection()
+            and self._toolbar.draw_toolbar.current_tool() == DrawTool.SELECT
+            and self._inline_text_enabled
+            and not self._inline_doc.is_empty()
+        ):
+            hit_char = self._inline_doc.hit_test_char(event.position(), padding=6.0)
+            if hit_char is not None:
+                start_c, end_c = self._inline_doc.word_bounds_at(hit_char)
+                self._drag_mode = _DragMode.NONE
+                self._text_sel_anchor = start_c
+                self._text_sel_focus = end_c
+                self._reposition_text_pill()
+                self._text_pill.show()
+                self._text_pill.raise_()
+                self.update()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         pos = event.position().toPoint()
+        pos_f = event.position()
 
         if self._drag_mode == _DragMode.NONE:
+            if (
+                self._has_valid_selection()
+                and self._toolbar.draw_toolbar.current_tool() == DrawTool.SELECT
+                and self._inline_text_enabled
+                and not self._inline_doc.is_empty()
+                and self._hit_test_handles(pos) == _DragMode.NONE
+            ):
+                new_hover = self._inline_doc.hit_test_word(pos_f, padding=5.0)
+            else:
+                new_hover = None
+            if new_hover != self._hovered_word_idx:
+                self._hovered_word_idx = new_hover
+                self.update()
+
             self._update_hover_cursor(pos)
             if self._has_valid_selection() and self._toolbar.draw_toolbar.current_tool() == DrawTool.EYEDROPPER:
                 self._hover_pos = pos
                 self._copied_color_note = ""
+                self.update()
+            return
+
+        if self._drag_mode == _DragMode.TEXT_SELECT:
+            focus_idx = self._inline_doc.nearest_char_index(pos_f)
+            if focus_idx is not None and focus_idx != self._text_sel_focus:
+                self._text_sel_focus = focus_idx
                 self.update()
             return
 
@@ -593,12 +837,26 @@ class SelectionOverlay(QWidget):
             self.update()
             return
 
+        if self._drag_mode == _DragMode.TEXT_SELECT:
+            self._drag_mode = _DragMode.NONE
+            if self._has_selected_text():
+                self._reposition_text_pill()
+                self._text_pill.show()
+                self._text_pill.raise_()
+            else:
+                self._clear_inline_text_selection()
+            self.update()
+            return
+
         self._drag_mode = _DragMode.NONE
         if self._has_valid_selection():
             self.reposition_toolbar()
             self._toolbar.show()
             self._toolbar.raise_()
+            if self._inline_text_enabled:
+                self._start_inline_text_scan()
         else:
+            self._clear_inline_text_doc()
             self._selection = QRect()
             self._toolbar.hide()
         self.update()
@@ -627,7 +885,14 @@ class SelectionOverlay(QWidget):
             if event.key() == Qt.Key.Key_Y:
                 self._redo_annotation()
                 return
+            if event.key() == Qt.Key.Key_A and self._has_valid_selection():
+                if self._inline_text_enabled and not self._inline_doc.is_empty():
+                    self._select_all_inline_text()
+                    return
             if event.key() == Qt.Key.Key_C and self._has_valid_selection():
+                if self._has_selected_text():
+                    self._copy_selected_inline_text()
+                    return
                 self._on_copy_image()
                 return
             if event.key() == Qt.Key.Key_S and self._has_valid_selection():
@@ -670,6 +935,13 @@ class SelectionOverlay(QWidget):
     def _on_draw_tool_changed(self, _tool: DrawTool) -> None:
         self._commit_text_input()
         self._copied_color_note = ""
+        if _tool != DrawTool.SELECT:
+            self._hovered_word_idx = None
+            self._text_pill.hide()
+        elif self._inline_text_enabled and self._has_selected_text():
+            self._reposition_text_pill()
+            self._text_pill.show()
+            self._text_pill.raise_()
         self._update_hover_cursor(self.mapFromGlobal(self.cursor().pos()))
         self.update()
 
@@ -824,7 +1096,14 @@ class SelectionOverlay(QWidget):
         tool = self._toolbar.draw_toolbar.current_tool()
         if self._selection.contains(pos):
             if tool == DrawTool.SELECT:
-                self.setCursor(Qt.CursorShape.SizeAllCursor)
+                if (
+                    self._inline_text_enabled
+                    and not self._inline_doc.is_empty()
+                    and self._inline_doc.hit_test_word(QPointF(pos), padding=5.0) is not None
+                ):
+                    self.setCursor(Qt.CursorShape.IBeamCursor)
+                else:
+                    self.setCursor(Qt.CursorShape.SizeAllCursor)
             elif tool == DrawTool.TEXT:
                 self.setCursor(Qt.CursorShape.IBeamCursor)
             else:
@@ -941,7 +1220,205 @@ class SelectionOverlay(QWidget):
         self.save_image_requested.emit(cropped)
         self.deleteLater()
 
+    # ------------------------------------------------------------------
+    # Inline text selection helpers
+    # ------------------------------------------------------------------
+    def _has_selected_text(self) -> bool:
+        return (
+            self._inline_text_enabled
+            and not self._inline_doc.is_empty()
+            and self._text_sel_anchor is not None
+            and self._text_sel_focus is not None
+        )
+
+    def selected_inline_text(self) -> str:
+        """Return the currently highlighted inline text string (or empty string)."""
+        if not self._has_selected_text():
+            return ""
+        assert self._text_sel_anchor is not None and self._text_sel_focus is not None
+        return self._inline_doc.extract_range(self._text_sel_anchor, self._text_sel_focus)
+
+    def set_inline_text_lines(self, lines: list, image_size: tuple[int, int]) -> None:
+        """Apply recognized pixel-space OCR lines onto the current selection."""
+        if not self._has_valid_selection():
+            return
+        self._ocr_scanning = False
+        self._inline_doc = InlineTextDocument.from_pixel_lines(lines, image_size, self._selection)
+        self._inline_scanned_selection = QRect(self._selection)
+        self._text_sel_anchor = None
+        self._text_sel_focus = None
+        self._hovered_word_idx = None
+        self._text_pill.hide()
+        self._toolbar.update_inline_text_state(
+            active=self._inline_text_enabled,
+            scanning=False,
+            word_count=self._inline_doc.word_count(),
+        )
+        self.reposition_toolbar()
+        self._update_hover_cursor(self.mapFromGlobal(self.cursor().pos()))
+        self.update()
+
+    def _clear_inline_text_selection(self) -> None:
+        self._text_sel_anchor = None
+        self._text_sel_focus = None
+        self._text_pill.hide()
+        self.update()
+
+    def _clear_inline_text_doc(self) -> None:
+        self._ocr_job_id += 1
+        self._ocr_scanning = False
+        self._inline_doc = InlineTextDocument()
+        self._inline_scanned_selection = QRect()
+        self._text_sel_anchor = None
+        self._text_sel_focus = None
+        self._hovered_word_idx = None
+        self._text_pill.hide()
+
+    def _start_inline_text_scan(self) -> None:
+        if not self._has_valid_selection():
+            return
+        self._ocr_job_id += 1
+        job_id = self._ocr_job_id
+        self._ocr_scanning = True
+        self._inline_doc = InlineTextDocument()
+        self._inline_scanned_selection = QRect()
+        self._text_sel_anchor = None
+        self._text_sel_focus = None
+        self._hovered_word_idx = None
+        self._text_pill.hide()
+        self._toolbar.update_inline_text_state(active=True, scanning=True, word_count=0)
+
+        try:
+            cropped = self._snapshot.crop_logical_rect(self._selection, self.width(), self.height())
+        except ValueError:
+            self._ocr_scanning = False
+            self._toolbar.update_inline_text_state(active=True, scanning=False, word_count=0)
+            return
+
+        worker = _InlineTextWorker(job_id, cropped)
+        _LIVE_OCR_WORKERS.add(worker)
+        worker.finished_ok.connect(
+            lambda jid, lines, sz=cropped.size: self._on_inline_ocr_finished(jid, lines, sz)
+        )
+        worker.finished.connect(lambda w=worker: self._cleanup_inline_worker(w))
+        worker.start()
+
+    @staticmethod
+    def _cleanup_inline_worker(worker: QThread) -> None:
+        _LIVE_OCR_WORKERS.discard(worker)
+        worker.deleteLater()
+
+    def _on_inline_ocr_finished(self, job_id: int, lines: list, image_size: tuple[int, int]) -> None:
+        if job_id != self._ocr_job_id:
+            return
+        self.set_inline_text_lines(lines, image_size)
+
+    def _on_inline_text_toggled(self, enabled: bool) -> None:
+        self._inline_text_enabled = enabled
+        if not enabled:
+            self._ocr_job_id += 1
+            self._ocr_scanning = False
+            self._hovered_word_idx = None
+            self._text_pill.hide()
+            self._toolbar.update_inline_text_state(active=False, scanning=False, word_count=0)
+            self.reposition_toolbar()
+        else:
+            if self._toolbar.draw_toolbar.current_tool() != DrawTool.SELECT:
+                self._toolbar.draw_toolbar.set_tool(DrawTool.SELECT)
+            if self._has_valid_selection() and self._inline_scanned_selection != self._selection:
+                self._start_inline_text_scan()
+            else:
+                self._toolbar.update_inline_text_state(
+                    active=True,
+                    scanning=self._ocr_scanning,
+                    word_count=self._inline_doc.word_count(),
+                )
+                self.reposition_toolbar()
+                if self._has_selected_text():
+                    self._reposition_text_pill()
+                    self._text_pill.show()
+                    self._text_pill.raise_()
+        self._update_hover_cursor(self.mapFromGlobal(self.cursor().pos()))
+        self.update()
+
+    def _select_all_inline_text(self) -> None:
+        if self._inline_doc.is_empty():
+            return
+        self._toolbar.draw_toolbar.set_tool(DrawTool.SELECT)
+        self._inline_text_enabled = True
+        self._toolbar.inline_text_toggle_btn.setChecked(True)
+        self._text_sel_anchor = 0
+        self._text_sel_focus = self._inline_doc.char_count() - 1
+        self._reposition_text_pill()
+        self._text_pill.show()
+        self._text_pill.raise_()
+        self.update()
+
+    def _copy_selected_inline_text(self) -> None:
+        text = self.selected_inline_text()
+        if not text:
+            return
+        QGuiApplication.clipboard().setText(text)
+        self._show_inline_toast(f"✓ Đã copy {len(text)} ký tự vào Clipboard")
+
+    def _copy_selected_inline_text_and_close(self) -> None:
+        text = self.selected_inline_text()
+        if not text:
+            return
+        QGuiApplication.clipboard().setText(text)
+        self._cancel()
+
+    def _copy_all_inline_text(self) -> None:
+        text = self._inline_doc.full_text()
+        if not text:
+            return
+        QGuiApplication.clipboard().setText(text)
+        self._select_all_inline_text()
+        self._show_inline_toast(f"✓ Đã copy toàn bộ {len(text)} ký tự vào Clipboard")
+
+    def _show_inline_toast(self, message: str) -> None:
+        self._inline_toast_text = message
+        self._inline_toast_timer.start(2200)
+        self.update()
+
+    def _clear_inline_toast(self) -> None:
+        self._inline_toast_text = ""
+        self.update()
+
+    def _reposition_text_pill(self) -> None:
+        if not self._has_selected_text():
+            return
+        assert self._text_sel_anchor is not None and self._text_sel_focus is not None
+        rects = self._inline_doc.selection_rects(self._text_sel_anchor, self._text_sel_focus)
+        if not rects:
+            return
+        union = QRectF(rects[0])
+        for r in rects[1:]:
+            union = union.united(r)
+
+        self._text_pill.adjustSize()
+        pw = self._text_pill.width()
+        ph = self._text_pill.height()
+        margin = 8
+
+        px = round(max(margin, min(union.left(), self.width() - pw - margin)))
+        py_above = round(union.top() - ph - margin)
+        py_below = round(union.bottom() + margin)
+
+        tb_rect = self._toolbar.geometry() if self._toolbar.isVisible() else QRect()
+        if py_above >= margin and not QRect(px, py_above, pw, ph).intersects(tb_rect):
+            py = py_above
+        elif py_below + ph <= self.height() - margin and not QRect(px, py_below, pw, ph).intersects(tb_rect):
+            py = py_below
+        else:
+            py = max(margin, min(self._selection.top() - ph - margin, self.height() - ph - margin))
+            if QRect(px, py, pw, ph).intersects(tb_rect):
+                py = max(margin, tb_rect.top() - ph - 6)
+
+        self._text_pill.move(px, py)
+
     def _cancel(self) -> None:
+        self._ocr_job_id += 1
         self._commit_text_input(cancel=True)
         self.hide()
         self.cancelled.emit()

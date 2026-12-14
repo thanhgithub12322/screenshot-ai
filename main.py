@@ -12,12 +12,14 @@ from PIL import Image
 from PySide6.QtCore import QObject, QPoint, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon, QWidget
 
 from app.browser_paste import GoogleAiModePaster
 from app.capture import capture_virtual_screen, pil_to_qpixmap
 from app.config import CONFIG_DIR, AppConfig, load_config, save_config
 from app.hotkey import GlobalHotkeyManager
+from app.magnifier import SmoothMagnifierController
+from app.mouse_wheel_hook import GlobalMouseWheelHook
 from app.selection_grabber import SelectionTextGrabber
 from app.startup import set_startup_enabled
 from app.ui.annotations import save_pil_image_dialog
@@ -28,6 +30,7 @@ from app.ui.settings_dialog import SettingsDialog
 from app.ui.translate_window import TranslateWindow
 from app.ui.tray import TrayController, create_app_icon
 from app.ui.updater_ui import UpdateCoordinator
+from app.ui.window_utils import bring_window_to_front
 
 _INSTANCE_SERVER_NAME = "screenshot_ai_instance_v1"
 
@@ -81,20 +84,30 @@ class ScreenshotAIApp(QObject):
         self._selection_translate_hotkey_mgr = GlobalHotkeyManager(qt_app, hotkey_id=4)
         self._selection_translate_hotkey_mgr.triggered.connect(self.translate_selected_text)
 
+        self._magnifier = SmoothMagnifierController(self._config, parent=self)
+        self._magnifier_wheel_hook = GlobalMouseWheelHook(self)
+        self._magnifier_wheel_hook.wheel_triggered.connect(self._magnifier.on_wheel)
+
+        self._magnifier_toggle_hotkey_mgr = GlobalHotkeyManager(qt_app, hotkey_id=5)
+        self._magnifier_toggle_hotkey_mgr.triggered.connect(self._magnifier.toggle)
+
         self._tray = TrayController(
             self._config.hotkey,
             secondary_hotkey_label=self._config.secondary_hotkey,
             translate_hotkey_label=self._config.translate_hotkey,
             selection_translate_hotkey_label=self._config.selection_translate_hotkey,
+            magnifier_hotkey_label=self._effective_magnifier_hotkey_label(self._config),
             theme_key=self._config.ui_theme,
             parent=self,
         )
         self._qt_app.setWindowIcon(create_app_icon(self._config.ui_theme))
         self._tray.capture_requested.connect(self._start_capture_after_menu_close)
         self._tray.translate_requested.connect(self.open_translator)
+        self._tray.magnifier_toggle_requested.connect(self._magnifier.toggle)
         self._tray.settings_requested.connect(self.open_settings)
         self._tray.check_update_requested.connect(self.check_for_updates)
         self._tray.quit_requested.connect(self.quit_app)
+        self._magnifier.state_changed.connect(lambda active, _z: self._tray.set_magnifier_active(active))
         self._tray.show()
 
         self._updater = UpdateCoordinator(self)
@@ -129,6 +142,20 @@ class ScreenshotAIApp(QObject):
             if not ok_sel:
                 warnings.append(err_sel)
 
+        if self._config.magnifier_enabled and self._config.magnifier_scroll_hotkey.strip():
+            ok_mag_scroll, err_mag_scroll = self._magnifier_wheel_hook.register(
+                self._config.magnifier_scroll_hotkey
+            )
+            if not ok_mag_scroll:
+                warnings.append(err_mag_scroll)
+
+        if self._config.magnifier_enabled and self._config.magnifier_toggle_hotkey.strip():
+            ok_mag_key, err_mag_key = self._magnifier_toggle_hotkey_mgr.register(
+                self._config.magnifier_toggle_hotkey
+            )
+            if not ok_mag_key:
+                warnings.append(err_mag_key)
+
         if not warnings:
             capture_combo = (
                 f"{self._config.hotkey} / {self._config.secondary_hotkey}"
@@ -159,7 +186,13 @@ class ScreenshotAIApp(QObject):
             self._overlay.activateWindow()
             return
 
+        # Capture while the fullscreen magnifier transform is still applied so
+        # the selection overlay shows the same zoomed view the user is looking at.
         snapshot = capture_virtual_screen()
+        if self._magnifier.is_active():
+            self._magnifier.reset(immediate=True)
+            self._qt_app.processEvents()
+
         overlay = SelectionOverlay(snapshot, theme_key=self._config.ui_theme)
         overlay.ocr_requested.connect(self._handle_ocr)
         overlay.translate_requested.connect(self._handle_translate)
@@ -193,9 +226,7 @@ class ScreenshotAIApp(QObject):
         win.recapture_requested.connect(self._start_capture_after_menu_close)
         win.destroyed.connect(lambda _obj=None, w=win: self._remove_window(w))
         self._result_windows.append(win)
-        win.show()
-        win.raise_()
-        win.activateWindow()
+        bring_window_to_front(win, keep_on_top=win._pinned)
         return win
 
     def _remove_window(self, win: ResultWindow) -> None:
@@ -290,9 +321,7 @@ class ScreenshotAIApp(QObject):
     def open_translator(self) -> None:
         """Open or raise the standalone text translator window."""
         if self._translate_window is not None:
-            self._translate_window.show()
-            self._translate_window.raise_()
-            self._translate_window.activateWindow()
+            bring_window_to_front(self._translate_window, keep_on_top=self._translate_window._pinned)
             self._translate_window.translator.source_edit.setFocus()
             return
 
@@ -301,10 +330,15 @@ class ScreenshotAIApp(QObject):
         win.capture_requested.connect(self._start_capture_after_menu_close)
         win.destroyed.connect(lambda _obj=None: setattr(self, "_translate_window", None))
         self._translate_window = win
-        win.show()
-        win.raise_()
-        win.activateWindow()
+        bring_window_to_front(win, keep_on_top=win._pinned)
         win.translator.source_edit.setFocus()
+
+    @staticmethod
+    def _effective_magnifier_hotkey_label(cfg: AppConfig) -> str:
+        if not cfg.magnifier_enabled:
+            return ""
+        parts = [p for p in (cfg.magnifier_scroll_hotkey.strip(), cfg.magnifier_toggle_hotkey.strip()) if p]
+        return " / ".join(parts)
 
     def _apply_optional_hotkey_change(
         self,
@@ -331,7 +365,9 @@ class ScreenshotAIApp(QObject):
 
     def open_settings(self) -> None:
         """Open the settings dialog and apply any changes."""
-        dialog = SettingsDialog(self._config)
+        sender = self.sender()
+        parent_window = sender if isinstance(sender, QWidget) and sender.isWindow() else None
+        dialog = SettingsDialog(self._config, parent=parent_window)
         if dialog.exec() != dialog.DialogCode.Accepted:
             return
 
@@ -363,16 +399,45 @@ class ScreenshotAIApp(QObject):
             "phím tắt Dịch chữ bôi đen",
         )
 
+        if new_config.magnifier_enabled:
+            target_scroll = new_config.magnifier_scroll_hotkey.strip()
+            if target_scroll != self._config.magnifier_scroll_hotkey.strip() or not self._config.magnifier_enabled:
+                if target_scroll:
+                    ok_ms, err_ms = self._magnifier_wheel_hook.register(target_scroll)
+                    if not ok_ms:
+                        QMessageBox.warning(None, "Lỗi đăng ký phím cuộn phóng to", err_ms)
+                        if self._config.magnifier_enabled and self._config.magnifier_scroll_hotkey.strip():
+                            self._magnifier_wheel_hook.register(self._config.magnifier_scroll_hotkey)
+                        else:
+                            self._magnifier_wheel_hook.unregister()
+                        new_config.magnifier_scroll_hotkey = self._config.magnifier_scroll_hotkey
+                else:
+                    self._magnifier_wheel_hook.unregister()
+
+            target_mag_toggle = new_config.magnifier_toggle_hotkey.strip()
+            old_mag_toggle = self._config.magnifier_toggle_hotkey.strip() if self._config.magnifier_enabled else ""
+            new_config.magnifier_toggle_hotkey = self._apply_optional_hotkey_change(
+                self._magnifier_toggle_hotkey_mgr,
+                old_mag_toggle,
+                target_mag_toggle,
+                "phím Bật/tắt phóng to",
+            )
+        else:
+            self._magnifier_wheel_hook.unregister()
+            self._magnifier_toggle_hotkey_mgr.unregister()
+
         self._config = new_config
         save_config(self._config)
         startup_ok, startup_err = set_startup_enabled(dialog.start_with_windows_enabled())
         if not startup_ok and startup_err:
             QMessageBox.warning(None, "Lỗi khởi động cùng Windows", startup_err)
+        self._magnifier.update_config(self._config)
         self._tray.update_hotkey_labels(
             self._config.hotkey,
             self._config.secondary_hotkey,
             self._config.translate_hotkey,
             self._config.selection_translate_hotkey,
+            self._effective_magnifier_hotkey_label(self._config),
         )
         self._tray.update_theme(self._config.ui_theme)
         self._qt_app.setWindowIcon(create_app_icon(self._config.ui_theme))
@@ -407,6 +472,9 @@ class ScreenshotAIApp(QObject):
         self._secondary_hotkey_mgr.dispose()
         self._translate_hotkey_mgr.dispose()
         self._selection_translate_hotkey_mgr.dispose()
+        self._magnifier_toggle_hotkey_mgr.dispose()
+        self._magnifier_wheel_hook.dispose()
+        self._magnifier.dispose()
         self._tray.hide()
         self._qt_app.quit()
 

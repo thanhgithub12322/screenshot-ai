@@ -29,6 +29,7 @@ from app.translate_service import TRANSLATION_MODES
 from app.ui.annotations import ImageAnnotatorDialog, save_pil_image_dialog
 from app.ui.styles import build_stylesheet, get_theme
 from app.ui.translate_window import TranslatorWidget, expand_window_to_fit_text
+from app.ui.window_utils import resize_window_clamped, set_window_pinned
 
 
 class _OcrWorker(QThread):
@@ -118,16 +119,17 @@ class ResultWindow(QWidget):
         self._ai_paster = GoogleAiModePaster(self)
         self._ai_paster.completed.connect(self._on_browser_paste_status)
         self._ai_paster.timed_out.connect(self._on_browser_paste_status)
-        self._pinned = True
+        self._pinned = False
 
         self.setWindowTitle("Screenshot AI")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumSize(700, 520)
-        self.resize(1020, 780)
+        self.setWindowFlags(Qt.WindowType.Window)
+        self.setMinimumSize(540, 360)
+        init_w, init_h = self._config.effective_result_window_size()
+        self.resize(init_w, init_h)
 
         self._build_ui()
-        self.apply_theme(self._config.ui_theme)
+        self.apply_theme(self._config.ui_theme, result_font_size=self._config.effective_result_font_size())
         self._center_on_screen()
 
     def _build_ui(self) -> None:
@@ -172,7 +174,8 @@ class ResultWindow(QWidget):
         self.pin_btn = QPushButton("📌 Ghim")
         self.pin_btn.setObjectName("CompactBtn")
         self.pin_btn.setCheckable(True)
-        self.pin_btn.setChecked(True)
+        self.pin_btn.setChecked(False)
+        self.pin_btn.setToolTip("Ghim cửa sổ luôn nổi trên các ứng dụng khác")
         self.pin_btn.clicked.connect(self._toggle_pin)
 
         self.settings_btn = QPushButton("⚙️ Cài đặt")
@@ -420,10 +423,11 @@ class ResultWindow(QWidget):
     # ------------------------------------------------------------------
     # Public actions
     # ------------------------------------------------------------------
-    def apply_theme(self, theme_key: str) -> None:
-        """Apply ``theme_key`` to this result window."""
+    def apply_theme(self, theme_key: str, *, result_font_size: int | None = None) -> None:
+        """Apply ``theme_key`` and result font size to this result window."""
         theme = get_theme(theme_key)
-        self.setStyleSheet(build_stylesheet(theme.key))
+        font_px = result_font_size if result_font_size is not None else self._config.effective_result_font_size()
+        self.setStyleSheet(build_stylesheet(theme.key, result_font_size=font_px))
         self.thumb_label.setStyleSheet(
             f"background-color: {theme.input_bg}; border: 1.5px solid {theme.border}; "
             "border-radius: 10px; padding: 2px;"
@@ -431,10 +435,14 @@ class ResultWindow(QWidget):
 
     def update_config(self, config: AppConfig) -> None:
         """Apply updated configuration to the active window."""
+        prev_size = self._config.effective_result_window_size()
         self._config = config
         self.ai_model_badge.setText(config.gemini_model)
         self.translator_widget.update_config(config)
-        self.apply_theme(config.ui_theme)
+        self.apply_theme(config.ui_theme, result_font_size=config.effective_result_font_size())
+        new_size = config.effective_result_window_size()
+        if new_size != prev_size and not self.isMaximized():
+            resize_window_clamped(self, new_size[0], new_size[1], min_width=520, min_height=360, center=False)
 
     def start_ocr(self, explicit_mode: str | None = None, *, _keep_pending_translate: bool = False) -> None:
         """Switch to OCR tab and extract text asynchronously."""
@@ -621,25 +629,27 @@ class ResultWindow(QWidget):
 
     def _fit_ocr_view_without_scroll(self) -> None:
         """Auto-expand ResultWindow (within screen bounds) so extracted OCR text fits cleanly."""
-        if not self.ocr_text_edit.toPlainText().strip():
+        if not self._config.result_auto_expand or not self.ocr_text_edit.toPlainText().strip():
             return
         expand_window_to_fit_text(
             self,
             self.ocr_text_edit,
             extra_padding=16,
-            min_height=520,
-            max_width_cap=1360,
+            min_height=360,
+            max_width_cap=max(1360, self.width()),
         )
         self.ocr_text_edit.verticalScrollBar().setValue(0)
 
     def _fit_ai_view_without_scroll(self) -> None:
         """Auto-expand ResultWindow (within screen bounds) so AI answers/translations fit cleanly."""
+        if not self._config.result_auto_expand:
+            return
         expand_window_to_fit_text(
             self,
             self.ai_chat_view,
             extra_padding=18,
-            min_height=520,
-            max_width_cap=1360,
+            min_height=360,
+            max_width_cap=max(1360, self.width()),
         )
         if len(self._history) <= 1:
             self.ai_chat_view.verticalScrollBar().setValue(0)
@@ -746,8 +756,7 @@ class ResultWindow(QWidget):
 
     def _toggle_pin(self) -> None:
         self._pinned = self.pin_btn.isChecked()
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._pinned)
-        self.show()
+        set_window_pinned(self, self._pinned)
 
     def _on_recapture(self) -> None:
         self.hide()
@@ -755,13 +764,14 @@ class ResultWindow(QWidget):
         self.deleteLater()
 
     def _center_on_screen(self) -> None:
-        screen = QGuiApplication.primaryScreen().availableGeometry()
-        w = min(self.width(), max(520, screen.width() - 32))
-        h = min(self.height(), max(460, screen.height() - 32))
-        self.resize(w, h)
-        x = screen.x() + (screen.width() - w) // 2
-        y = screen.y() + (screen.height() - h) // 2
-        self.move(x, y)
+        resize_window_clamped(
+            self,
+            self.width(),
+            self.height(),
+            min_width=520,
+            min_height=360,
+            center=True,
+        )
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.translator_widget.cleanup()

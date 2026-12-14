@@ -21,6 +21,7 @@ from app.gemini_client import friendly_ai_error
 from app.translate_service import TRANSLATION_MODES, TranslationResult, translate_text_smart
 from app.ui.styles import build_stylesheet
 from app.ui.translate_window import expand_window_to_fit_text
+from app.ui.window_utils import bring_window_to_front, resize_window_clamped, set_window_pinned
 
 
 class _SmartTranslateWorker(QThread):
@@ -74,17 +75,18 @@ class QuickTranslatePopup(QWidget):
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._config = config
-        self._pinned = True
+        self._pinned = False
         self._request_id = 0
         self._worker: _SmartTranslateWorker | None = None
         self._retired_workers: list[_SmartTranslateWorker] = []
 
         self.setWindowTitle("Dịch nhanh — Screenshot AI")
-        self.apply_theme(self._config.ui_theme)
+        self.apply_theme(self._config.ui_theme, result_font_size=self._config.effective_result_font_size())
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowFlags(Qt.WindowType.Window)
         self.setMinimumSize(540, 340)
-        self.resize(780, 440)
+        init_w, init_h = self._config.effective_quick_popup_size()
+        self.resize(init_w, init_h)
 
         self._build_ui()
 
@@ -113,7 +115,8 @@ class QuickTranslatePopup(QWidget):
         self.pin_btn = QPushButton("📌 Ghim")
         self.pin_btn.setObjectName("CompactBtn")
         self.pin_btn.setCheckable(True)
-        self.pin_btn.setChecked(True)
+        self.pin_btn.setChecked(False)
+        self.pin_btn.setToolTip("Ghim popup luôn nổi trên các ứng dụng khác")
         self.pin_btn.clicked.connect(self._toggle_pin)
 
         self.close_btn = QPushButton("✕ Đóng")
@@ -202,14 +205,19 @@ class QuickTranslatePopup(QWidget):
         footer.addWidget(self.copy_btn)
         root.addLayout(footer)
 
-    def apply_theme(self, theme_key: str) -> None:
-        """Apply ``theme_key`` to the popup window."""
-        self.setStyleSheet(build_stylesheet(theme_key))
+    def apply_theme(self, theme_key: str, *, result_font_size: int | None = None) -> None:
+        """Apply ``theme_key`` and result font size to the popup window."""
+        font_px = result_font_size if result_font_size is not None else self._config.effective_result_font_size()
+        self.setStyleSheet(build_stylesheet(theme_key, result_font_size=font_px))
 
     def update_config(self, config: AppConfig) -> None:
         """Apply updated configuration to the popup."""
+        prev_size = self._config.effective_quick_popup_size()
         self._config = config
-        self.apply_theme(config.ui_theme)
+        self.apply_theme(config.ui_theme, result_font_size=config.effective_result_font_size())
+        new_size = config.effective_quick_popup_size()
+        if new_size != prev_size:
+            resize_window_clamped(self, new_size[0], new_size[1], min_width=480, min_height=320, center=False)
 
     def position_near(self, anchor_pos: QPoint | None) -> None:
         """Position the popup near ``anchor_pos`` while staying inside screen bounds."""
@@ -243,9 +251,7 @@ class QuickTranslatePopup(QWidget):
         """Show popup immediately and translate ``text`` asynchronously."""
         clean = text.strip()
         self.position_near(anchor_pos)
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        bring_window_to_front(self, keep_on_top=self._pinned)
 
         if not clean:
             self._request_id += 1
@@ -329,14 +335,14 @@ class QuickTranslatePopup(QWidget):
 
     def fit_result_without_scroll(self) -> None:
         """Auto-expand popup within screen bounds if translated text overflows."""
-        if not self.target_edit.toPlainText().strip():
+        if not self._config.result_auto_expand or not self.target_edit.toPlainText().strip():
             return
         expand_window_to_fit_text(
             self,
             self.target_edit,
             extra_padding=16,
             min_height=340,
-            max_width_cap=1240,
+            max_width_cap=max(1240, self.width()),
         )
         self.target_edit.verticalScrollBar().setValue(0)
 
@@ -347,8 +353,7 @@ class QuickTranslatePopup(QWidget):
 
     def _toggle_pin(self) -> None:
         self._pinned = self.pin_btn.isChecked()
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._pinned)
-        self.show()
+        set_window_pinned(self, self._pinned)
 
     def _copy_result(self) -> None:
         text = self.target_edit.toPlainText()
