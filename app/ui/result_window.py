@@ -27,7 +27,7 @@ from app.gemini_client import friendly_ai_error
 from app.ocr_service import extract_text
 from app.translate_service import TRANSLATION_MODES
 from app.ui.annotations import ImageAnnotatorDialog, save_pil_image_dialog
-from app.ui.styles import build_stylesheet, get_theme
+from app.ui.styles import apply_surface_depth, build_stylesheet, get_theme
 from app.ui.translate_window import TranslatorWidget, expand_window_to_fit_text
 from app.ui.window_utils import resize_window_clamped, set_window_pinned
 
@@ -106,6 +106,7 @@ class ResultWindow(QWidget):
 
     def __init__(self, image: Image.Image, config: AppConfig) -> None:
         super().__init__(None)
+        self.setObjectName("AppWindow")
         self._image = image
         self._config = config
         self._history: list[tuple[str, str]] = []
@@ -134,8 +135,8 @@ class ResultWindow(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(9)
 
         # Single slim header bar to maximize result content area
         header = QHBoxLayout()
@@ -428,6 +429,7 @@ class ResultWindow(QWidget):
         theme = get_theme(theme_key)
         font_px = result_font_size if result_font_size is not None else self._config.effective_result_font_size()
         self.setStyleSheet(build_stylesheet(theme.key, result_font_size=font_px))
+        apply_surface_depth(self, theme.key)
         self.thumb_label.setStyleSheet(
             f"background-color: {theme.input_bg}; border: 1.5px solid {theme.border}; "
             "border-radius: 10px; padding: 2px;"

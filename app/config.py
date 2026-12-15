@@ -80,6 +80,11 @@ MAGNIFIER_SMOOTHNESS_PRESETS: dict[str, tuple[str, float]] = {
     "ultra": ("Siêu mượt (Trượt êm)", 8.5),
 }
 
+SELECTION_TOOLBAR_ORIENTATIONS: dict[str, str] = {
+    "vertical": "Theo chiều dọc",
+    "horizontal": "Theo chiều ngang",
+}
+
 RESULT_SIZE_PRESETS: dict[str, tuple[str, int, int]] = {
     "small": ("Nhỏ (800 × 600)", 800, 600),
     "medium": ("Vừa — Mặc định (1020 × 780)", 1020, 780),
@@ -115,6 +120,7 @@ class AppConfig:
     result_window_height: int = DEFAULT_RESULT_WINDOW_HEIGHT
     result_auto_expand: bool = True
     result_font_size: int = DEFAULT_RESULT_FONT_SIZE
+    selection_toolbar_orientation: str = "vertical"
     magnifier_enabled: bool = True
     magnifier_scroll_hotkey: str = "Ctrl+Alt+Scroll"
     magnifier_toggle_hotkey: str = ""
@@ -198,6 +204,8 @@ def load_config(path: Path = CONFIG_FILE) -> AppConfig:
         filtered["magnifier_mode"] = DEFAULT_MAGNIFIER_MODE
     if filtered.get("magnifier_smoothness") not in MAGNIFIER_SMOOTHNESS_PRESETS:
         filtered["magnifier_smoothness"] = DEFAULT_MAGNIFIER_SMOOTHNESS
+    if filtered.get("selection_toolbar_orientation") not in SELECTION_TOOLBAR_ORIENTATIONS:
+        filtered["selection_toolbar_orientation"] = "vertical"
     if "magnifier_default_zoom" in filtered:
         filtered["magnifier_default_zoom"] = _clamp_float(
             float(filtered["magnifier_default_zoom"]), MIN_MAGNIFIER_ZOOM, MAX_MAGNIFIER_ZOOM

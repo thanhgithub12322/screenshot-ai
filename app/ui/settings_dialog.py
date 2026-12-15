@@ -40,6 +40,7 @@ from app.config import (
     MIN_RESULT_WINDOW_WIDTH,
     OCR_MODES,
     RESULT_SIZE_PRESETS,
+    SELECTION_TOOLBAR_ORIENTATIONS,
     AppConfig,
 )
 from app.hotkey import (
@@ -51,7 +52,7 @@ from app.hotkey import (
     qt_key_to_hotkey_string,
 )
 from app.startup import is_startup_enabled
-from app.ui.styles import THEME_PALETTES, build_stylesheet, get_theme
+from app.ui.styles import THEME_PALETTES, apply_surface_depth, build_stylesheet, get_theme
 from app.ui.window_utils import bring_window_to_front
 from app.updater import normalize_github_repo
 
@@ -264,11 +265,12 @@ class SettingsDialog(QDialog):
 
     def __init__(self, config: AppConfig, parent=None) -> None:
         super().__init__(parent)
+        self.setObjectName("AppWindow")
         self._config = config
         self._active_theme_key = config.ui_theme
         self._first_show = True
         self.setWindowTitle("Cài đặt — Screenshot AI")
-        self.setMinimumWidth(660)
+        self.setMinimumWidth(640)
 
         self._build_ui()
         self.apply_theme(self._config.ui_theme)
@@ -281,7 +283,7 @@ class SettingsDialog(QDialog):
             return
         avail = screen_obj.availableGeometry()
         content_hint = self._scroll_content.sizeHint()
-        ideal_w = max(680, content_hint.width() + 48, self.sizeHint().width())
+        ideal_w = max(720, content_hint.width() + 60, self.sizeHint().width())
         ideal_h = max(self.sizeHint().height(), content_hint.height() + 84)
         target_w = min(ideal_w, max(640, avail.width() - 40))
         target_h = min(ideal_h, max(480, avail.height() - 48))
@@ -506,6 +508,16 @@ class SettingsDialog(QDialog):
         theme_row.addLayout(swatch_row)
         theme_form.addRow("Bảng màu:", theme_row)
 
+        self.selection_toolbar_orientation_combo = QComboBox()
+        for key, label in SELECTION_TOOLBAR_ORIENTATIONS.items():
+            self.selection_toolbar_orientation_combo.addItem(label, key)
+        orientation_idx = self.selection_toolbar_orientation_combo.findData(
+            self._config.selection_toolbar_orientation
+        )
+        if orientation_idx >= 0:
+            self.selection_toolbar_orientation_combo.setCurrentIndex(orientation_idx)
+        theme_form.addRow("Bố cục nút chụp:", self.selection_toolbar_orientation_combo)
+
         self._theme_desc_label = QLabel()
         self._theme_desc_label.setObjectName("MutedLabel")
         self._theme_desc_label.setWordWrap(True)
@@ -657,6 +669,7 @@ class SettingsDialog(QDialog):
         theme = get_theme(theme_key)
         self._active_theme_key = theme.key
         self.setStyleSheet(build_stylesheet(theme.key))
+        apply_surface_depth(self, theme.key)
         dot_border = "#475569" if theme.is_dark else "#CBD5E1"
         for dot, hex_code in zip(self._theme_swatches, theme.swatches):
             dot.setStyleSheet(
@@ -852,6 +865,9 @@ class SettingsDialog(QDialog):
             result_window_height=self.result_height_spin.value(),
             result_auto_expand=self.auto_expand_checkbox.isChecked(),
             result_font_size=self.result_font_spin.value(),
+            selection_toolbar_orientation=str(
+                self.selection_toolbar_orientation_combo.currentData() or "vertical"
+            ),
             magnifier_enabled=self.magnifier_enabled_checkbox.isChecked(),
             magnifier_scroll_hotkey=mag_scroll_clean,
             magnifier_toggle_hotkey=self.magnifier_toggle_hotkey_input.text().strip(),

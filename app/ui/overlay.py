@@ -10,7 +10,9 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QT
 from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
+    QBoxLayout,
     QGridLayout,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -41,6 +43,11 @@ from app.ui.styles import build_stylesheet, get_theme
 _HANDLE_RADIUS = 5
 _HANDLE_HIT_SIZE = 12
 _MIN_SELECTION = 10
+
+
+def _rgba(hex_color: str, alpha: int) -> str:
+    color = QColor(hex_color)
+    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha})"
 
 
 class _DragMode(Enum):
@@ -102,7 +109,7 @@ class _TextSelectionPill(QFrame):
         self.copy_btn.setToolTip("Sao chép đoạn chữ đang chọn vào Clipboard (giữ nguyên ảnh chụp)")
         self.copy_btn.clicked.connect(self.copy_clicked.emit)
 
-        self.copy_close_btn = QPushButton("✓ Copy & Đóng")
+        self.copy_close_btn = QPushButton("✅ Copy & Đóng")
         self.copy_close_btn.setObjectName("CompactBtn")
         self.copy_close_btn.setToolTip("Sao chép đoạn chữ đang chọn và đóng màn hình chụp")
         self.copy_close_btn.clicked.connect(self.copy_close_clicked.emit)
@@ -123,7 +130,6 @@ class _ActionToolbar(QFrame):
     """Floating action bar anchored near the selected screenshot region."""
 
     ocr_clicked = Signal()
-    translate_clicked = Signal()
     ocr_translate_clicked = Signal(str)
     rewrite_tests_clicked = Signal()
     google_ai_clicked = Signal(str)
@@ -134,23 +140,163 @@ class _ActionToolbar(QFrame):
     copy_all_inline_clicked = Signal()
     cancel_clicked = Signal()
 
-    def __init__(self, parent: QWidget, *, theme_key: str = DEFAULT_UI_THEME) -> None:
+    def __init__(
+        self,
+        parent: QWidget,
+        *,
+        theme_key: str = DEFAULT_UI_THEME,
+        orientation: str = "vertical",
+    ) -> None:
         super().__init__(parent)
+        self._orientation = orientation if orientation in ("vertical", "horizontal") else "vertical"
         self.setObjectName("ToolbarCard")
-        self.setStyleSheet(
-            build_stylesheet(theme_key)
-            + """
+        self.setProperty("toolbarOrientation", self._orientation)
+        toolbar_styles = build_stylesheet(theme_key) + """
 QFrame#ToolbarCard QPushButton { padding: 4px 8px; font-size: 11px; border-radius: 8px; }
 QFrame#ToolbarCard QPushButton#DrawToolBtn { padding: 2px; font-size: 12px; }
 QFrame#ToolbarCard QPushButton#DrawSizeBtn { padding: 2px 4px; font-size: 10px; }
 QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
 """
+        if self._orientation == "vertical":
+            palette = get_theme(theme_key)
+            edge_alpha = 142 if palette.is_dark else 76
+            surface_alpha = 236 if palette.is_dark else 220
+            surface_start = _rgba(palette.primary_grad[0], edge_alpha)
+            surface_mid = _rgba(palette.card_bg, surface_alpha)
+            surface_end = _rgba(palette.translate_grad[0], edge_alpha)
+            border = _rgba(palette.focus_border, 190 if palette.is_dark else 160)
+            muted = palette.text_muted
+            button_top = _rgba(palette.btn_bg, 235)
+            button_bottom = _rgba(palette.window_bg, 212)
+            hover_top = _rgba(palette.btn_hover_bg, 246)
+            accent, accent_hover = palette.primary_grad, palette.primary_hover_grad
+            accent_text = palette.primary_text
+            selected_border = palette.btn_checked_border
+            danger_bg, danger_border, danger_text = palette.danger_bg, palette.danger_border, palette.danger_text
+            divider = _rgba(palette.border, 116 if palette.is_dark else 142)
+            shadow_alpha = 110 if palette.is_dark else 48
+            header_tint = _rgba(palette.primary_grad[0], 185 if palette.is_dark else 98)
+            toolbar_styles += f"""
+QFrame#ToolbarCard {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 {surface_start}, stop:0.22 {surface_mid}, stop:0.78 {surface_mid}, stop:1 {surface_end});
+    border: 1.5px solid {border};
+    border-radius: 18px;
+}}
+QFrame#ToolbarCard QFrame#Divider {{ background: {divider}; }}
+QFrame#ToolbarCard QLabel#SectionTitle {{
+    color: {palette.section_title_color};
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.55px;
+}}
+QFrame#ToolbarCard QLabel#ToolbarHeading {{
+    color: {palette.title_color};
+    background: {header_tint};
+    border: 1px solid {border};
+    border-radius: 9px;
+    padding: 5px 10px;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+}}
+QFrame#ToolbarCard QLabel#MutedLabel {{ color: {muted}; font-size: 10px; }}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton {{
+    text-align: left;
+    padding: 3px 11px;
+    min-height: 23px;
+    font-size: 12px;
+    border-radius: 10px;
+    border: 1px solid {border};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {button_top}, stop:1 {button_bottom});
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {hover_top}, stop:1 {button_top});
+    border-color: {palette.focus_border};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#PrimaryBtn {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {accent[0]}, stop:1 {palette.translate_grad[0]});
+    color: {accent_text};
+    border-color: {palette.primary_border};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#PrimaryBtn:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {accent_hover[0]}, stop:1 {palette.translate_hover_grad[0]});
+    border-color: {palette.focus_border};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#AiBtn {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {palette.ai_grad[0]}, stop:1 {palette.ai_grad[1]});
+    border-color: {palette.ai_border};
+    color: {palette.ai_text};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#AiBtn:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {palette.ai_hover_grad[0]}, stop:1 {palette.ai_hover_grad[1]});
+    border-color: {palette.focus_border};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#GoogleAiBtn {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {palette.google_grad[0]}, stop:1 {palette.google_grad[1]});
+    border-color: {palette.google_border};
+    color: {palette.google_text};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#GoogleAiBtn:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {palette.google_hover_grad[0]}, stop:1 {palette.google_hover_grad[1]});
+    border-color: {palette.focus_border};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#RewriteBtn {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {palette.rewrite_grad[0]}, stop:1 {palette.rewrite_grad[1]});
+    border-color: {palette.rewrite_border};
+    color: {palette.rewrite_text};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#RewriteBtn:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {palette.rewrite_hover_grad[0]}, stop:1 {palette.rewrite_hover_grad[1]});
+    border-color: {palette.focus_border};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#QuickTranslateBtn {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {palette.quick_bg}, stop:1 {palette.card_bg});
+    color: {palette.quick_text};
+    border-color: {palette.quick_border};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#QuickTranslateBtn:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {palette.btn_hover_bg}, stop:1 {palette.quick_bg});
+    border-color: {palette.focus_border};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#DrawToolBtn,
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#DrawSizeBtn {{
+    min-height: 0;
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#ColorSwatch {{
+    min-height: 0;
+    padding: 0;
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#DrawToolBtn:checked,
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#DrawSizeBtn:checked {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {palette.primary_grad[0]}, stop:1 {palette.primary_grad[1]});
+    color: {palette.primary_text};
+    border-color: {selected_border};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#DangerBtn {{
+    background: transparent;
+    border-color: transparent;
+    color: {muted};
+}}
+QFrame#ToolbarCard[toolbarOrientation="vertical"] QPushButton#DangerBtn:hover {{
+    background: {danger_bg};
+    border-color: {danger_border};
+    color: {danger_text};
+}}
+"""
+        self.setStyleSheet(
+            toolbar_styles
         )
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 7)
+        shadow.setColor(QColor(15, 23, 42, shadow_alpha if self._orientation == "vertical" else 38))
+        self.setGraphicsEffect(shadow)
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(5)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(6)
 
         self._drag_offset: QPoint | None = None
         self._drag_handle = QLabel("⠿")
@@ -160,29 +306,31 @@ QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
         self._drag_handle.setFixedSize(24, 24)
         self._drag_handle.setToolTip("Giữ chuột trái và kéo để chuyển thanh công cụ đến vị trí khác")
         self._drag_handle.installEventFilter(self)
+        header_row = QHBoxLayout()
+        header_title = QLabel("✨ THAO TÁC")
+        header_title.setObjectName("ToolbarHeading")
+        header_row.addWidget(header_title)
+        header_row.addStretch(1)
+        header_row.addWidget(self._drag_handle)
+        root.addLayout(header_row)
 
         btn_grid = QGridLayout()
         btn_grid.setContentsMargins(0, 0, 0, 0)
         btn_grid.setSpacing(4)
 
-        self.ocr_btn = QPushButton("📝 OCR")
+        self.ocr_btn = QPushButton("📝 Nhận diện chữ")
         self.ocr_btn.setObjectName("PrimaryBtn")
         self.ocr_btn.setToolTip("Trích xuất văn bản từ vùng ảnh đã chọn (OCR)")
         self.ocr_btn.clicked.connect(self.ocr_clicked.emit)
 
-        self.translate_btn = QPushButton("🔤 Dịch EN → VI")
-        self.translate_btn.setObjectName("TranslateBtn")
-        self.translate_btn.setToolTip("Dịch nhanh nội dung tiếng Anh trong ảnh sang tiếng Việt (Gemini)")
-        self.translate_btn.clicked.connect(self.translate_clicked.emit)
-
-        self.rewrite_tests_btn = QPushButton("⚡ Viết Test")
+        self.rewrite_tests_btn = QPushButton("⚡ Viết test")
         self.rewrite_tests_btn.setObjectName("RewriteBtn")
         self.rewrite_tests_btn.setToolTip(
             "Dùng Gemini API viết lại danh sách test nhanh (cpl 5, fpl 5, ...) và tự copy"
         )
         self.rewrite_tests_btn.clicked.connect(self.rewrite_tests_clicked.emit)
 
-        self.ai_toggle_btn = QPushButton("✨ Gemini")
+        self.ai_toggle_btn = QPushButton("✨ Hỏi Gemini")
         self.ai_toggle_btn.setObjectName("AiBtn")
         self.ai_toggle_btn.setToolTip("Hỏi trực tiếp Gemini ngay trên app về vùng ảnh đã chọn")
         self.ai_toggle_btn.clicked.connect(self._toggle_ai_bar)
@@ -194,60 +342,57 @@ QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
             lambda: self.google_ai_clicked.emit(self.prompt_input.text().strip())
         )
 
-        self.copy_img_btn = QPushButton("📋 Copy")
+        self.copy_img_btn = QPushButton("📋 Sao chép ảnh")
         self.copy_img_btn.setToolTip("Sao chép vùng ảnh đã chọn (kèm nét vẽ) vào Clipboard (Ctrl+C)")
         self.copy_img_btn.clicked.connect(self.copy_image_clicked.emit)
 
-        self.save_img_btn = QPushButton("💾 Lưu Ảnh")
+        self.save_img_btn = QPushButton("💾 Lưu ảnh")
         self.save_img_btn.setToolTip("Lưu vùng ảnh đã chọn (kèm nét vẽ) ra file ảnh (Ctrl+S)")
         self.save_img_btn.clicked.connect(self.save_image_clicked.emit)
 
-        self.cancel_btn = QPushButton("✕ Hủy")
+        self.cancel_btn = QPushButton("✕ Hủy chụp")
         self.cancel_btn.setObjectName("DangerBtn")
         self.cancel_btn.setToolTip("Hủy (ESC)")
         self.cancel_btn.clicked.connect(self.cancel_clicked.emit)
 
-        # Row 0: Content extraction & AI actions
-        btn_grid.addWidget(self.ocr_btn, 0, 0)
-        btn_grid.addWidget(self.translate_btn, 0, 1)
-        btn_grid.addWidget(self.rewrite_tests_btn, 0, 2)
-        btn_grid.addWidget(self.ai_toggle_btn, 0, 3)
-
-        # Row 1: Browser AI & clipboard/save/cancel utilities
-        btn_grid.addWidget(self.google_ai_btn, 1, 0)
-        btn_grid.addWidget(self.copy_img_btn, 1, 1)
-        btn_grid.addWidget(self.save_img_btn, 1, 2)
-        btn_grid.addWidget(self.cancel_btn, 1, 3)
+        action_buttons = (
+            self.ocr_btn,
+            self.ai_toggle_btn,
+            self.google_ai_btn,
+            self.rewrite_tests_btn,
+            self.copy_img_btn,
+            self.save_img_btn,
+        )
+        if self._orientation == "vertical":
+            for row, button in enumerate(action_buttons[:4]):
+                btn_grid.addWidget(button, row, 0)
+            utility_divider = QFrame()
+            utility_divider.setObjectName("Divider")
+            btn_grid.addWidget(utility_divider, 4, 0)
+            for row, button in enumerate(action_buttons[4:], start=5):
+                btn_grid.addWidget(button, row, 0)
+        else:
+            for index, button in enumerate((*action_buttons, self.cancel_btn)):
+                btn_grid.addWidget(button, index // 4, index % 4)
 
         root.addLayout(btn_grid)
 
-        controls_row = QHBoxLayout()
-        controls_row.setContentsMargins(0, 0, 0, 0)
-        controls_row.setSpacing(4)
-        self.more_toggle_btn = QPushButton("＋ Thêm công cụ")
-        self.more_toggle_btn.setObjectName("ChipBtn")
-        self.more_toggle_btn.setCheckable(True)
-        self.more_toggle_btn.setToolTip("Mở hoặc thu gọn các công cụ dịch, chọn chữ và vẽ")
-        self.more_toggle_btn.toggled.connect(self._toggle_more_actions)
-        controls_row.addWidget(self.more_toggle_btn)
-        controls_row.addStretch(1)
-        controls_row.addWidget(self._drag_handle)
-        root.addLayout(controls_row)
-
-        self.more_actions_panel = QWidget()
-        more_layout = QVBoxLayout(self.more_actions_panel)
-        more_layout.setContentsMargins(0, 2, 0, 0)
-        more_layout.setSpacing(4)
+        more_layout = root
 
         top_divider = QFrame()
         top_divider.setObjectName("Divider")
         more_layout.addWidget(top_divider)
 
         # Compact Image -> Text -> Translate strip
-        ocr_translate_row = QHBoxLayout()
+        row_direction = (
+            QBoxLayout.Direction.TopToBottom
+            if self._orientation == "vertical"
+            else QBoxLayout.Direction.LeftToRight
+        )
+        ocr_translate_row = QBoxLayout(row_direction)
         ocr_translate_row.setContentsMargins(0, 0, 0, 0)
         ocr_translate_row.setSpacing(6)
-        ocr_translate_label = QLabel("Ảnh → Chữ → Dịch:")
+        ocr_translate_label = QLabel("🌐 OCR + DỊCH")
         ocr_translate_label.setObjectName("SectionTitle")
         ocr_translate_row.addWidget(ocr_translate_label)
 
@@ -281,12 +426,28 @@ QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
         ocr_translate_row.addWidget(self.ocr_translate_vi_en_btn)
         ocr_translate_row.addWidget(self.ocr_translate_auto_vi_btn)
         ocr_translate_row.addWidget(self.ocr_translate_en_vi_btn)
-        ocr_translate_row.addStretch(1)
+        if self._orientation == "horizontal":
+            ocr_translate_row.addStretch(1)
         more_layout.addLayout(ocr_translate_row)
 
-        inline_row = QHBoxLayout()
+        inline_divider = QFrame()
+        inline_divider.setObjectName("Divider")
+        more_layout.addWidget(inline_divider)
+        inline_header = QHBoxLayout()
+        inline_title = QLabel("🔤 CHỌN CHỮ TRONG ẢNH")
+        inline_title.setObjectName("SectionTitle")
+        inline_header.addWidget(inline_title)
+        inline_header.addStretch(1)
+        more_layout.addLayout(inline_header)
+
+        inline_direction = (
+            QBoxLayout.Direction.TopToBottom
+            if self._orientation == "vertical"
+            else QBoxLayout.Direction.LeftToRight
+        )
+        inline_row = QBoxLayout(inline_direction)
         inline_row.setContentsMargins(0, 0, 0, 0)
-        inline_row.setSpacing(6)
+        inline_row.setSpacing(5)
 
         self.inline_text_toggle_btn = QPushButton("🔤 Chọn chữ")
         self.inline_text_toggle_btn.setObjectName("ChipBtn")
@@ -305,10 +466,14 @@ QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
 
         self.inline_status_label = QLabel("Nhấn 'Chọn chữ' để bôi đen chữ ngay trên ảnh")
         self.inline_status_label.setObjectName("MutedLabel")
+        if self._orientation == "vertical":
+            self.inline_status_label.setText("Chọn chữ để sao chép")
+            self.inline_status_label.setWordWrap(True)
+            self.inline_status_label.setMaximumWidth(112)
 
         inline_row.addWidget(self.inline_text_toggle_btn)
         inline_row.addWidget(self.copy_all_inline_btn)
-        inline_row.addWidget(self.inline_status_label, 1)
+        inline_row.addWidget(self.inline_status_label, 0 if self._orientation == "vertical" else 1)
         more_layout.addLayout(inline_row)
 
         draw_divider = QFrame()
@@ -316,10 +481,20 @@ QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
         more_layout.addWidget(draw_divider)
 
         # Compact drawing & annotation toolbar
-        self.draw_toolbar = DrawingToolbar(self, include_select=True, theme_key=theme_key)
+        draw_header = QHBoxLayout()
+        draw_title = QLabel("🎨 CHÚ THÍCH ẢNH")
+        draw_title.setObjectName("SectionTitle")
+        draw_header.addWidget(draw_title)
+        draw_header.addStretch(1)
+        more_layout.addLayout(draw_header)
+
+        self.draw_toolbar = DrawingToolbar(
+            self,
+            include_select=True,
+            theme_key=theme_key,
+            orientation=self._orientation,
+        )
         more_layout.addWidget(self.draw_toolbar)
-        self.more_actions_panel.hide()
-        root.addWidget(self.more_actions_panel)
 
         # Collapsible inline AI prompt panel
         self.ai_panel = QWidget()
@@ -359,6 +534,11 @@ QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
 
         self.ai_panel.hide()
         root.addWidget(self.ai_panel)
+        if self._orientation == "vertical":
+            cancel_divider = QFrame()
+            cancel_divider.setObjectName("Divider")
+            root.addWidget(cancel_divider)
+            root.addWidget(self.cancel_btn)
         self.adjustSize()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
@@ -384,7 +564,6 @@ QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
         """Collapse the inline AI bar, clear prompt text, and reset drawing tools."""
         self.prompt_input.clear()
         self.ai_panel.hide()
-        self.more_toggle_btn.setChecked(False)
         self.draw_toolbar.reset()
         self.inline_text_toggle_btn.blockSignals(True)
         self.inline_text_toggle_btn.setChecked(False)
@@ -395,21 +574,31 @@ QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
     def update_inline_text_state(self, *, active: bool = True, scanning: bool, word_count: int) -> None:
         """Update inline text status badge and Copy All button."""
         if scanning:
-            self.inline_text_toggle_btn.setText("⏳ Đang quét chữ...")
+            self.inline_text_toggle_btn.setText("⏳ Đang quét chữ…")
             self.copy_all_inline_btn.setEnabled(False)
-            self.inline_status_label.setText("Đang nhận diện văn bản trên ảnh...")
+            self.inline_status_label.setText(
+                "Đang nhận diện…" if self._orientation == "vertical" else "Đang nhận diện văn bản trên ảnh..."
+            )
         elif not active:
             self.inline_text_toggle_btn.setText("🔤 Chọn chữ")
             self.copy_all_inline_btn.setEnabled(False)
-            self.inline_status_label.setText("Nhấn 'Chọn chữ' để bôi đen chữ ngay trên ảnh")
+            self.inline_status_label.setText(
+                "Chọn chữ để sao chép"
+                if self._orientation == "vertical"
+                else "Nhấn 'Chọn chữ' để bôi đen chữ ngay trên ảnh"
+            )
         elif word_count > 0:
             self.inline_text_toggle_btn.setText(f"🔤 Chọn chữ ({word_count})")
             self.copy_all_inline_btn.setEnabled(True)
-            self.inline_status_label.setText("Kéo bôi đen trực tiếp trên chữ để Copy (Ctrl+C)")
+            self.inline_status_label.setText(
+                "Kéo chọn • Ctrl+C" if self._orientation == "vertical" else "Kéo bôi đen trực tiếp trên chữ để Copy (Ctrl+C)"
+            )
         else:
             self.inline_text_toggle_btn.setText("🔤 Chọn chữ (0)")
             self.copy_all_inline_btn.setEnabled(False)
-            self.inline_status_label.setText("Không phát hiện chữ trong vùng này")
+            self.inline_status_label.setText(
+                "Không thấy chữ" if self._orientation == "vertical" else "Không phát hiện chữ trong vùng này"
+            )
 
     def _toggle_ai_bar(self) -> None:
         visible = not self.ai_panel.isVisible()
@@ -418,16 +607,6 @@ QFrame#ToolbarCard QLabel#MutedLabel { font-size: 10px; }
         overlay = self.parentWidget()
         if overlay is not None:
             overlay.reposition_toolbar()
-
-    def _toggle_more_actions(self, expanded: bool) -> None:
-        self.more_actions_panel.setVisible(expanded)
-        self.more_toggle_btn.setText("− Thu gọn" if expanded else "＋ Thêm công cụ")
-        self.adjustSize()
-        overlay = self.parentWidget()
-        if overlay is not None:
-            overlay.reposition_toolbar()
-        if isinstance(self.parentWidget(), SelectionOverlay):
-            self.parentWidget().reposition_toolbar()
         if visible:
             self.prompt_input.setFocus()
 
@@ -442,7 +621,6 @@ class SelectionOverlay(QWidget):
     """Fullscreen overlay that freezes the desktop and lets the user select and annotate a region."""
 
     ocr_requested = Signal(object)            # PIL.Image
-    translate_requested = Signal(object)      # PIL.Image
     ocr_translate_requested = Signal(object, str)  # PIL.Image, translation mode
     rewrite_tests_requested = Signal(object)  # PIL.Image
     google_ai_requested = Signal(object, str) # PIL.Image, optional prompt
@@ -451,7 +629,13 @@ class SelectionOverlay(QWidget):
     save_image_requested = Signal(object)     # PIL.Image
     cancelled = Signal()
 
-    def __init__(self, snapshot: ScreenSnapshot, *, theme_key: str = DEFAULT_UI_THEME) -> None:
+    def __init__(
+        self,
+        snapshot: ScreenSnapshot,
+        *,
+        theme_key: str = DEFAULT_UI_THEME,
+        toolbar_orientation: str = "vertical",
+    ) -> None:
         super().__init__(None)
         self._snapshot = snapshot
         self._theme = get_theme(theme_key)
@@ -507,10 +691,13 @@ class SelectionOverlay(QWidget):
         self._text_pill.copy_close_clicked.connect(self._copy_selected_inline_text_and_close)
         self._text_pill.clear_clicked.connect(self._clear_inline_text_selection)
 
-        self._toolbar = _ActionToolbar(self, theme_key=self._theme.key)
+        self._toolbar = _ActionToolbar(
+            self,
+            theme_key=self._theme.key,
+            orientation=toolbar_orientation,
+        )
         self._toolbar.hide()
         self._toolbar.ocr_clicked.connect(self._on_ocr)
-        self._toolbar.translate_clicked.connect(self._on_translate)
         self._toolbar.ocr_translate_clicked.connect(self._on_ocr_translate)
         self._toolbar.rewrite_tests_clicked.connect(self._on_rewrite_tests)
         self._toolbar.google_ai_clicked.connect(self._on_google_ai)
@@ -1258,12 +1445,6 @@ class SelectionOverlay(QWidget):
         cropped = self._cropped_image()
         self.hide()
         self.ocr_requested.emit(cropped)
-        self.deleteLater()
-
-    def _on_translate(self) -> None:
-        cropped = self._cropped_image()
-        self.hide()
-        self.translate_requested.emit(cropped)
         self.deleteLater()
 
     def _on_ocr_translate(self, mode: str) -> None:

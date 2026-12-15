@@ -193,9 +193,12 @@ class ScreenshotAIApp(QObject):
             self._magnifier.reset(immediate=True)
             self._qt_app.processEvents()
 
-        overlay = SelectionOverlay(snapshot, theme_key=self._config.ui_theme)
+        overlay = SelectionOverlay(
+            snapshot,
+            theme_key=self._config.ui_theme,
+            toolbar_orientation=self._config.selection_toolbar_orientation,
+        )
         overlay.ocr_requested.connect(self._handle_ocr)
-        overlay.translate_requested.connect(self._handle_translate)
         overlay.ocr_translate_requested.connect(self._handle_ocr_translate)
         overlay.rewrite_tests_requested.connect(self._handle_rewrite_tests)
         overlay.google_ai_requested.connect(self._handle_google_ai)
@@ -237,11 +240,6 @@ class ScreenshotAIApp(QObject):
         self._retire_overlay()
         win = self._create_result_window(image)
         win.start_ocr()
-
-    def _handle_translate(self, image: Image.Image) -> None:
-        self._retire_overlay()
-        win = self._create_result_window(image)
-        win.start_translate_en_vi()
 
     def _handle_ocr_translate(self, image: Image.Image, mode: str) -> None:
         self._retire_overlay()

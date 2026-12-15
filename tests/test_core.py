@@ -295,7 +295,7 @@ class TestDualAiUiButtons(unittest.TestCase):
 
         win.close()
 
-    def test_overlay_translate_button_and_compact_grid_layout(self) -> None:
+    def test_overlay_translate_button_and_vertical_layout(self) -> None:
         from PySide6.QtWidgets import QGridLayout
 
         img = Image.new("RGB", (400, 300), (20, 30, 40))
@@ -303,17 +303,29 @@ class TestDualAiUiButtons(unittest.TestCase):
         overlay = SelectionOverlay(snap)
         overlay._selection = QRect(10, 10, 100, 80)
 
-        first_item = overlay._toolbar.layout().itemAt(0)
-        self.assertIsNotNone(first_item)
-        self.assertIsInstance(first_item.layout(), QGridLayout)
-        grid = first_item.layout()
-        self.assertEqual(grid.rowCount(), 2)
-        self.assertEqual(grid.columnCount(), 4)
+        actions_item = overlay._toolbar.layout().itemAt(1)
+        self.assertIsNotNone(actions_item)
+        self.assertIsInstance(actions_item.layout(), QGridLayout)
+        actions = actions_item.layout()
+        self.assertEqual(actions.columnCount(), 1)
+        action_rows = [
+            actions.getItemPosition(index)[:2]
+            for index in range(actions.count())
+            if actions.itemAt(index).widget() is not None
+            and actions.itemAt(index).widget().objectName() != "Divider"
+        ]
+        self.assertEqual(len(action_rows), 6)
+        self.assertEqual({column for _, column in action_rows}, {0})
 
-        translate_calls: list[object] = []
-        overlay.translate_requested.connect(translate_calls.append)
-        overlay._toolbar.translate_btn.click()
+        translate_calls: list[tuple[Image.Image, str]] = []
+        overlay.ocr_translate_requested.connect(
+            lambda image, mode: translate_calls.append((image, mode))
+        )
+        overlay._toolbar.ocr_translate_vi_en_btn.click()
         self.assertEqual(len(translate_calls), 1)
+        self.assertEqual(translate_calls[0][1], "vi_en")
+        self.assertGreater(translate_calls[0][0].width, 0)
+        self.assertGreater(translate_calls[0][0].height, 0)
         overlay.deleteLater()
 
     def test_result_window_translate_button_triggers_en_vi_prompt(self) -> None:

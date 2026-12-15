@@ -4,12 +4,45 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QFrame, QGraphicsDropShadowEffect, QWidget
+
 from app.config import (
     DEFAULT_RESULT_FONT_SIZE,
     DEFAULT_UI_THEME,
     MAX_RESULT_FONT_SIZE,
     MIN_RESULT_FONT_SIZE,
 )
+
+
+def _rgba(hex_color: str, alpha: int) -> str:
+    """Convert a palette hex color to Qt's translucent color syntax."""
+    value = hex_color.lstrip("#")
+    if len(value) != 6:
+        return hex_color
+    red, green, blue = (int(value[index:index + 2], 16) for index in (0, 2, 4))
+    return f"rgba({red}, {green}, {blue}, {alpha})"
+
+
+def apply_surface_depth(root: QWidget, theme_key: str) -> None:
+    """Add restrained, theme-tinted lift to glass cards in a finished view."""
+    theme = get_theme(theme_key)
+    alpha = 42 if not theme.is_dark else 76
+    for card in root.findChildren(QFrame):
+        if card.objectName() not in {"Card", "SectionCard"}:
+            continue
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(22 if card.objectName() == "Card" else 16)
+        shadow.setOffset(0, 5 if card.objectName() == "Card" else 3)
+        shadow.setColor(QColor(*_rgb(theme.primary_grad[1]), alpha))
+        card.setGraphicsEffect(shadow)
+
+
+def _rgb(hex_color: str) -> tuple[int, int, int]:
+    value = hex_color.lstrip("#")
+    if len(value) != 6:
+        return (100, 116, 139)
+    return tuple(int(value[index:index + 2], 16) for index in (0, 2, 4))
 
 
 @dataclass(frozen=True)
@@ -699,20 +732,30 @@ QWidget {{
     font-size: 13px;
 }}
 
+QWidget#AppWindow, QDialog#AppWindow {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 {t.window_bg}, stop:0.72 {t.window_bg},
+        stop:1 {_rgba(t.primary_grad[0], 112)});
+}}
+
 QLabel {{
     background-color: transparent;
 }}
 
 QFrame#Card, QFrame#ToolbarCard {{
-    background-color: {t.card_bg};
-    border: 1.5px solid {t.border};
-    border-radius: 14px;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 {_rgba(t.card_bg, 248)}, stop:0.56 {_rgba(t.card_bg, 236)},
+        stop:1 {_rgba(t.primary_grad[1], 22)});
+    border: 1px solid {_rgba(t.border, 190)};
+    border-top: 1px solid {_rgba(t.primary_grad[1], 92)};
+    border-radius: 18px;
 }}
 
 QFrame#SectionCard {{
-    background-color: {t.section_bg};
-    border: 1.5px solid {t.section_border};
-    border-radius: 13px;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 {_rgba(t.section_bg, 250)}, stop:1 {_rgba(t.primary_grad[0], 30)});
+    border: 1px solid {_rgba(t.section_border, 205)};
+    border-radius: 16px;
 }}
 
 QFrame#Divider {{
@@ -782,22 +825,26 @@ QPushButton#ModeBtn:checked {{
 }}
 
 QPushButton {{
-    background-color: {t.btn_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {_rgba(t.btn_bg, 250)}, stop:1 {_rgba(t.btn_hover_bg, 240)});
     color: {t.btn_text};
-    border: 1.5px solid {t.border};
-    border-radius: 11px;
-    padding: 7px 13px;
+    border: 1px solid {_rgba(t.border, 210)};
+    border-radius: 12px;
+    min-height: 20px;
+    padding: 7px 14px;
     font-weight: 600;
 }}
 
 QPushButton:hover {{
-    background-color: {t.btn_hover_bg};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 {_rgba(t.btn_hover_bg, 255)}, stop:1 {_rgba(t.primary_grad[0], 42)});
     border-color: {t.focus_border};
     color: {t.btn_hover_text};
 }}
 
 QPushButton:pressed {{
-    background-color: {t.btn_pressed_bg};
+    background: {_rgba(t.btn_pressed_bg, 255)};
+    padding-top: 8px;
 }}
 
 QPushButton:disabled {{
@@ -1023,10 +1070,11 @@ QPushButton#DangerBtn:hover {{
 }}
 
 QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox, QSpinBox, QDoubleSpinBox {{
-    background-color: {t.input_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {_rgba(t.input_bg, 252)}, stop:1 {_rgba(t.section_bg, 246)});
     color: {t.text_primary};
-    border: 1.5px solid {t.border};
-    border-radius: 12px;
+    border: 1px solid {_rgba(t.border, 220)};
+    border-radius: 13px;
     padding: 8px 11px;
     selection-background-color: {t.selection_bg};
     selection-color: {t.selection_text};
@@ -1042,6 +1090,15 @@ QPlainTextEdit, QTextBrowser {{
 
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
     border: 2px solid {t.focus_border};
+    background: {_rgba(t.input_bg, 255)};
+}}
+
+QToolTip {{
+    background: {_rgba(t.card_bg, 250)};
+    color: {t.text_primary};
+    border: 1px solid {_rgba(t.focus_border, 190)};
+    border-radius: 9px;
+    padding: 6px 9px;
 }}
 
 QScrollArea {{

@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from app.config import AppConfig
 from app.gemini_client import friendly_ai_error
 from app.translate_service import TRANSLATION_MODES, TranslationResult, translate_text
-from app.ui.styles import build_stylesheet
+from app.ui.styles import apply_surface_depth, build_stylesheet
 from app.ui.window_utils import resize_window_clamped, set_window_pinned
 
 
@@ -525,6 +525,7 @@ class TranslateWindow(QWidget):
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__(None)
+        self.setObjectName("AppWindow")
         self._config = config
         self._pinned = False
 
@@ -541,8 +542,8 @@ class TranslateWindow(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(9)
 
         header = QHBoxLayout()
         header.setSpacing(6)
@@ -582,6 +583,7 @@ class TranslateWindow(QWidget):
         """Apply ``theme_key`` and result font size to the translator window."""
         font_px = result_font_size if result_font_size is not None else self._config.effective_result_font_size()
         self.setStyleSheet(build_stylesheet(theme_key, result_font_size=font_px))
+        apply_surface_depth(self, theme_key)
 
     def update_config(self, config: AppConfig) -> None:
         """Apply updated configuration to the translator."""

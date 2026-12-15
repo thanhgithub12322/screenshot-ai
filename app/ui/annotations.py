@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -40,7 +41,7 @@ from PySide6.QtWidgets import (
 
 from app.config import DEFAULT_UI_THEME
 from app.ui.color_picker import format_color_for_modifiers, rgb_to_css_hsl, rgb_to_css_rgb, rgb_to_hex
-from app.ui.styles import build_stylesheet, get_theme
+from app.ui.styles import apply_surface_depth, build_stylesheet, get_theme
 
 
 class DrawTool(Enum):
@@ -634,9 +635,11 @@ class DrawingToolbar(QWidget):
         *,
         include_select: bool = True,
         theme_key: str = DEFAULT_UI_THEME,
+        orientation: str = "horizontal",
     ) -> None:
         super().__init__(parent)
         self._include_select = include_select
+        self._orientation = orientation if orientation in ("vertical", "horizontal") else "horizontal"
         self._theme = get_theme(theme_key)
         self._current_tool = DrawTool.SELECT if include_select else DrawTool.PEN
         self._current_color = QColor("#EF4444")
@@ -645,31 +648,66 @@ class DrawingToolbar(QWidget):
         self._color_buttons: list[tuple[QColor, QPushButton]] = []
         self._width_buttons: dict[int, QPushButton] = {}
 
-        root = QVBoxLayout(self)
+        is_vertical = self._orientation == "vertical"
+        root = QHBoxLayout(self) if is_vertical else QVBoxLayout(self)
         root.setContentsMargins(0, 2, 0, 0)
         root.setSpacing(5)
 
-        # Row 1: Drawing tools + history actions
-        tools_row = QHBoxLayout()
-        tools_row.setSpacing(4)
+        # In vertical mode, tools use a two-column grid, while colors and
+        # stroke widths stay in their own compact columns.
+        tools_column = QVBoxLayout() if is_vertical else None
+        color_column = QVBoxLayout() if is_vertical else None
+        width_column = QVBoxLayout() if is_vertical else None
+        if tools_column is not None:
+            tools_column.setSpacing(3)
+            color_column.setSpacing(3)
+            width_column.setSpacing(3)
+            tools_label = QLabel("CÔNG CỤ")
+            tools_label.setObjectName("MutedLabel")
+            color_label = QLabel("MÀU")
+            color_label.setObjectName("MutedLabel")
+            width_label = QLabel("NÉT")
+            width_label.setObjectName("MutedLabel")
+            tools_column.addWidget(tools_label)
+            color_column.addWidget(color_label)
+            width_column.addWidget(width_label)
+            root.addLayout(tools_column)
+            root.addLayout(color_column)
+            root.addLayout(width_column)
+
+        tools_row = QHBoxLayout() if not is_vertical else None
+        tools_grid = QGridLayout() if is_vertical else None
+        if tools_row is not None:
+            tools_row.setSpacing(4)
+        if tools_grid is not None:
+            tools_grid.setContentsMargins(0, 0, 0, 0)
+            tools_grid.setHorizontalSpacing(4)
+            tools_grid.setVerticalSpacing(4)
+
+        color_grid = QGridLayout() if is_vertical else None
+        if color_grid is not None:
+            color_grid.setContentsMargins(0, 0, 0, 0)
+            color_grid.setHorizontalSpacing(3)
+            color_grid.setVerticalSpacing(3)
+            color_column.addLayout(color_grid)
 
         tool_specs: list[tuple[DrawTool, str, str]] = []
         if include_select:
-            tool_specs.append((DrawTool.SELECT, "↖", "Chọn / Di chuyển vùng (V)"))
+            tool_specs.append((DrawTool.SELECT, "🖱️", "Chọn / Di chuyển vùng (V)"))
         tool_specs.extend(
             [
                 (DrawTool.PEN, "✏️", "Bút vẽ tự do (P)"),
                 (DrawTool.HIGHLIGHTER, "🖍️", "Bút dạ quang làm nổi (H) • Giữ Shift để tô thẳng"),
-                (DrawTool.LINE, "╱", "Đường thẳng (L) • Giữ Shift để căn 45°"),
-                (DrawTool.ARROW, "↗", "Mũi tên chỉ dẫn (A) • Giữ Shift để căn 45°"),
-                (DrawTool.RECT, "▢", "Khung chữ nhật (R) • Giữ Shift để vẽ vuông"),
-                (DrawTool.ELLIPSE, "◯", "Hình tròn / Elip (O) • Giữ Shift để vẽ tròn"),
-                (DrawTool.TEXT, "T", "Chèn chữ ghi chú (T)"),
-                (DrawTool.BLUR, "▦", "Che mờ thông tin nhạy cảm (B)"),
-                (DrawTool.STEP, "①", "Đánh số thứ tự 1, 2, 3... (N)"),
+                (DrawTool.LINE, "📏", "Đường thẳng (L) • Giữ Shift để căn 45°"),
+                (DrawTool.ARROW, "➡️", "Mũi tên chỉ dẫn (A) • Giữ Shift để căn 45°"),
+                (DrawTool.RECT, "🟦", "Khung chữ nhật (R) • Giữ Shift để vẽ vuông"),
+                (DrawTool.ELLIPSE, "⭕", "Hình tròn / Elip (O) • Giữ Shift để vẽ tròn"),
+                (DrawTool.TEXT, "🔤", "Chèn chữ ghi chú (T)"),
+                (DrawTool.BLUR, "🌫️", "Che mờ thông tin nhạy cảm (B)"),
+                (DrawTool.STEP, "🔢", "Đánh số thứ tự 1, 2, 3... (N)"),
                 (
                     DrawTool.EYEDROPPER,
-                    "💧 Mã màu",
+                    "💧",
                     "Check & copy mã màu (I) • Click: Copy HEX • Shift+Click: Copy RGB • Ctrl+Click: Copy HSL",
                 ),
             ]
@@ -679,17 +717,15 @@ class DrawingToolbar(QWidget):
             btn = QPushButton(label)
             btn.setObjectName("DrawToolBtn")
             btn.setCheckable(True)
-            if tool == DrawTool.EYEDROPPER:
-                btn.setFixedHeight(28)
-                btn.setMinimumWidth(78)
-            else:
-                btn.setFixedSize(30, 28)
+            btn.setFixedSize(28 if is_vertical else 30, 28)
             btn.setToolTip(tip)
             btn.clicked.connect(lambda _checked=False, t=tool: self.set_tool(t))
             self._tool_buttons[tool] = btn
-            tools_row.addWidget(btn)
-
-        tools_row.addWidget(self._make_separator())
+            if tools_grid is not None:
+                tool_index = len(self._tool_buttons) - 1
+                tools_grid.addWidget(btn, tool_index // 3, tool_index % 3, Qt.AlignmentFlag.AlignLeft)
+            elif tools_row is not None:
+                tools_row.addWidget(btn)
 
         self.undo_btn = QPushButton("↩")
         self.undo_btn.setObjectName("DrawToolBtn")
@@ -705,54 +741,79 @@ class DrawingToolbar(QWidget):
         self.redo_btn.setEnabled(False)
         self.redo_btn.clicked.connect(self.redo_clicked.emit)
 
-        self.clear_btn = QPushButton("🗑")
+        self.clear_btn = QPushButton("🗑️")
         self.clear_btn.setObjectName("DrawToolBtn")
-        self.clear_btn.setFixedSize(30, 28)
+        self.clear_btn.setFixedSize(24 if is_vertical else 30, 24 if is_vertical else 28)
         self.clear_btn.setToolTip("Xóa toàn bộ nét vẽ")
         self.clear_btn.setEnabled(False)
         self.clear_btn.clicked.connect(self.clear_clicked.emit)
 
-        tools_row.addWidget(self.undo_btn)
-        tools_row.addWidget(self.redo_btn)
-        tools_row.addWidget(self.clear_btn)
-        tools_row.addStretch(1)
-        root.addLayout(tools_row)
+        if tools_grid is not None:
+            tools_column.addLayout(tools_grid)
+            self.undo_btn.setFixedSize(24, 24)
+            self.redo_btn.setFixedSize(24, 24)
+            history_row = QHBoxLayout()
+            history_row.setSpacing(3)
+            history_row.addWidget(self.undo_btn)
+            history_row.addWidget(self.redo_btn)
+            history_row.addWidget(self.clear_btn)
+            tools_column.addSpacing(4)
+            tools_column.addLayout(history_row)
+        elif tools_row is not None:
+            tools_row.addWidget(self._make_separator())
+            tools_row.addWidget(self.undo_btn)
+            tools_row.addWidget(self.redo_btn)
+            tools_row.addWidget(self.clear_btn)
+            tools_row.addStretch(1)
+            root.addLayout(tools_row)
 
-        # Row 2: Color swatches + custom color + stroke width presets
+        # Keep the palette and stroke widths in their own vertical columns.
         style_row = QHBoxLayout()
-        style_row.setSpacing(5)
+        style_row.setSpacing(6)
 
-        for hex_code, color_name in PRESET_COLORS:
+        for index, (hex_code, color_name) in enumerate(PRESET_COLORS):
             qcolor = QColor(hex_code)
             swatch = QPushButton("")
-            swatch.setFixedSize(20, 20)
+            swatch.setObjectName("ColorSwatch")
+            swatch.setFixedSize(16 if is_vertical else 20, 16 if is_vertical else 20)
             swatch.setCheckable(True)
             swatch.setToolTip(f"Màu {color_name}")
             swatch.clicked.connect(lambda _checked=False, c=qcolor: self.set_color(c))
             self._color_buttons.append((qcolor, swatch))
-            style_row.addWidget(swatch)
+            if color_grid is not None:
+                color_grid.addWidget(swatch, index // 2, index % 2, Qt.AlignmentFlag.AlignLeft)
+            else:
+                style_row.addWidget(swatch)
 
         self.custom_color_btn = QPushButton("🎨")
         self.custom_color_btn.setObjectName("DrawToolBtn")
-        self.custom_color_btn.setFixedSize(28, 24)
+        self.custom_color_btn.setFixedSize(22 if is_vertical else 28, 22 if is_vertical else 24)
         self.custom_color_btn.setToolTip("Chọn màu tùy chỉnh...")
         self.custom_color_btn.clicked.connect(self._pick_custom_color)
-        style_row.addWidget(self.custom_color_btn)
+        if color_column is not None:
+            color_column.addWidget(self.custom_color_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        else:
+            style_row.addWidget(self.custom_color_btn)
 
-        style_row.addWidget(self._make_separator())
+        if not is_vertical:
+            style_row.addWidget(self._make_separator())
 
-        for px, short_label, tip in STROKE_WIDTHS:
+        for index, (px, short_label, tip) in enumerate(STROKE_WIDTHS):
             wbtn = QPushButton(short_label)
             wbtn.setObjectName("DrawSizeBtn")
             wbtn.setCheckable(True)
-            wbtn.setFixedSize(28, 24)
+            wbtn.setFixedSize(24 if is_vertical else 28, 22 if is_vertical else 24)
             wbtn.setToolTip(tip)
             wbtn.clicked.connect(lambda _checked=False, w=px: self.set_stroke_width(w))
             self._width_buttons[px] = wbtn
-            style_row.addWidget(wbtn)
+            if width_column is not None:
+                width_column.addWidget(wbtn, 0, Qt.AlignmentFlag.AlignLeft)
+            else:
+                style_row.addWidget(wbtn)
 
-        style_row.addStretch(1)
-        root.addLayout(style_row)
+        if not is_vertical:
+            style_row.addStretch(1)
+            root.addLayout(style_row)
 
         self._sync_tool_ui()
         self._sync_color_ui()
@@ -1079,6 +1140,7 @@ class ImageAnnotatorDialog(QDialog):
         theme_key: str = DEFAULT_UI_THEME,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("AppWindow")
         self._base_image = image
         self._result_image = image
         theme = get_theme(theme_key)
@@ -1139,10 +1201,10 @@ class ImageAnnotatorDialog(QDialog):
         # Bottom action buttons
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.copy_btn = QPushButton("📋 Copy Ảnh")
-        self.save_btn = QPushButton("💾 Lưu Ảnh...")
+        self.copy_btn = QPushButton("📋 Copy ảnh")
+        self.save_btn = QPushButton("💾 Lưu ảnh…")
         self.cancel_btn = QPushButton("Hủy")
-        self.apply_btn = QPushButton("✓ Áp dụng vào kết quả")
+        self.apply_btn = QPushButton("✅ Áp dụng vào kết quả")
         self.apply_btn.setObjectName("PrimaryBtn")
 
         bottom.addWidget(self.copy_btn)
@@ -1168,6 +1230,7 @@ class ImageAnnotatorDialog(QDialog):
         self.apply_btn.clicked.connect(self._apply_and_accept)
 
         self._fit_zoom()
+        apply_surface_depth(self, theme.key)
 
     def result_image(self) -> Image.Image:
         return self._result_image
